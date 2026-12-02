@@ -64,6 +64,12 @@ pub struct TrackMetadata {
     pub bitrate: Option<u32>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// File mtime (ns since epoch) and size when the tags were read; 0 = unknown.
+    /// The library scan reuses these tags while both are unchanged.
+    #[serde(default)]
+    pub file_mtime_ns: u64,
+    #[serde(default)]
+    pub file_size: u64,
 }
 
 impl TrackMetadata {

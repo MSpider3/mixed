@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ pub enum LibraryEntry {
     Directory {
         name: String,
         path: PathBuf,
-        children: Vec<LibraryEntry>,
+        /// Shared so cloning a directory (flat list, search) is O(1), not a subtree copy.
+        children: Arc<Vec<LibraryEntry>>,
     },
     Track {
         name: String,
@@ -76,7 +78,7 @@ impl LibraryEntry {
                 paths.push(path.clone());
             }
             LibraryEntry::Directory { children, .. } => {
-                for child in children {
+                for child in children.iter() {
                     child.collect_files_recursive(paths);
                 }
             }
@@ -110,7 +112,7 @@ impl LibraryEntry {
                 ));
             }
             LibraryEntry::Directory { children, .. } => {
-                for child in children {
+                for child in children.iter() {
                     child.collect_tracks_recursive(tracks);
                 }
             }
@@ -127,7 +129,7 @@ impl LibraryEntry {
             }
             LibraryEntry::Directory { children, .. } => {
                 let mut has_track = false;
-                for child in children {
+                for child in children.iter() {
                     match child {
                         LibraryEntry::Track { path, .. } => {
                             has_track = true;
@@ -197,7 +199,11 @@ struct WalkRecord {
 /// **Phase 2** — rayon parallel iterator reads audio metadata for every track
 /// simultaneously across all CPU cores, giving 4–8× speedup over a sequential
 /// scan on a multi-core machine.
-pub fn scan_library(root: &Path, strip_track_numbers: bool) -> Vec<LibraryEntry> {
+pub fn scan_library(
+    root: &Path,
+    strip_track_numbers: bool,
+    previous: &[LibraryEntry],
+) -> Vec<LibraryEntry> {
     if !root.is_dir() {
         return Vec::new();
     }
@@ -242,8 +248,12 @@ pub fn scan_library(root: &Path, strip_track_numbers: bool) -> Vec<LibraryEntry>
 
     // ── Phase 2: Parallel metadata reads (rayon) ─────────────────────────────
     // Each track path is processed independently — no shared state, no locks.
-    let metadata_vec: Vec<crate::data::metadata::TrackMetadata> =
-        audio_paths.par_iter().map(|p| read_metadata(p)).collect();
+    let mut old_meta = HashMap::new();
+    collect_metadata(previous, &mut old_meta);
+    let metadata_vec: Vec<crate::data::metadata::TrackMetadata> = audio_paths
+        .par_iter()
+        .map(|p| read_or_reuse(p, old_meta.get(p.as_path())))
+        .collect();
 
     // Build O(1) path→metadata lookup. `remove` later avoids cloning metadata.
     let mut path_to_meta: HashMap<PathBuf, crate::data::metadata::TrackMetadata> =
@@ -262,7 +272,7 @@ pub fn scan_library(root: &Path, strip_track_numbers: bool) -> Vec<LibraryEntry>
                     let dir_entry = LibraryEntry::Directory {
                         name: d_name,
                         path: d_path,
-                        children: d_children,
+                        children: Arc::new(d_children),
                     };
                     if let Some(parent) = dir_stack.last_mut() {
                         parent.2.push(dir_entry);
@@ -304,7 +314,7 @@ pub fn scan_library(root: &Path, strip_track_numbers: bool) -> Vec<LibraryEntry>
             let dir_entry = LibraryEntry::Directory {
                 name: d_name,
                 path: d_path,
-                children: d_children,
+                children: Arc::new(d_children),
             };
             if let Some(parent) = dir_stack.last_mut() {
                 parent.2.push(dir_entry);
@@ -315,6 +325,94 @@ pub fn scan_library(root: &Path, strip_track_numbers: bool) -> Vec<LibraryEntry>
     }
 
     root_entries
+}
+
+/// (mtime in ns, size) of a file; `None` when it cannot be read.
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let ns = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((ns, m.len()))
+}
+
+/// True when cached metadata still matches the file. A zero stamp (cache from an
+/// older version) never matches, so such files are re-read once.
+fn can_reuse(old: &crate::data::metadata::TrackMetadata, stamp: (u64, u64)) -> bool {
+    old.file_mtime_ns != 0 && (old.file_mtime_ns, old.file_size) == stamp
+}
+
+fn read_or_reuse(
+    path: &Path,
+    old: Option<&&crate::data::metadata::TrackMetadata>,
+) -> crate::data::metadata::TrackMetadata {
+    let stamp = file_stamp(path);
+    if let (Some(old), Some(stamp)) = (old, stamp) {
+        if can_reuse(old, stamp) {
+            return (*old).clone();
+        }
+    }
+    let mut meta = read_metadata(path);
+    if let Some((ns, size)) = stamp {
+        meta.file_mtime_ns = ns;
+        meta.file_size = size;
+    }
+    meta
+}
+
+fn collect_metadata<'a>(
+    entries: &'a [LibraryEntry],
+    out: &mut HashMap<&'a Path, &'a crate::data::metadata::TrackMetadata>,
+) {
+    for e in entries {
+        match e {
+            LibraryEntry::Track { path, metadata, .. } => {
+                out.insert(path.as_path(), metadata);
+            }
+            LibraryEntry::Directory { children, .. } => collect_metadata(children, out),
+        }
+    }
+}
+
+/// True when two scans describe the same tree (same names, paths and file stamps),
+/// so the swap and the cache rewrite can be skipped.
+pub fn same_library(a: &[LibraryEntry], b: &[LibraryEntry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (
+                LibraryEntry::Track {
+                    name: n1,
+                    path: p1,
+                    metadata: m1,
+                },
+                LibraryEntry::Track {
+                    name: n2,
+                    path: p2,
+                    metadata: m2,
+                },
+            ) => {
+                n1 == n2
+                    && p1 == p2
+                    && m1.file_mtime_ns != 0
+                    && (m1.file_mtime_ns, m1.file_size) == (m2.file_mtime_ns, m2.file_size)
+            }
+            (
+                LibraryEntry::Directory {
+                    name: n1,
+                    path: p1,
+                    children: c1,
+                },
+                LibraryEntry::Directory {
+                    name: n2,
+                    path: p2,
+                    children: c2,
+                },
+            ) => n1 == n2 && p1 == p2 && same_library(c1, c2),
+            _ => false,
+        })
 }
 
 /// Flattens the library tree for UI rendering. Collapsed directories are not
@@ -362,4 +460,42 @@ pub fn flatten_library(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::metadata::TrackMetadata;
+
+    fn meta(mtime: u64, size: u64) -> TrackMetadata {
+        TrackMetadata {
+            file_mtime_ns: mtime,
+            file_size: size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reuses_metadata_only_when_stamp_matches() {
+        assert!(can_reuse(&meta(5, 10), (5, 10)));
+        assert!(!can_reuse(&meta(5, 10), (6, 10)));
+        assert!(!can_reuse(&meta(5, 10), (5, 11)));
+    }
+
+    #[test]
+    fn old_cache_without_stamp_is_never_reused() {
+        assert!(!can_reuse(&meta(0, 0), (0, 0)));
+    }
+
+    #[test]
+    fn same_library_detects_changed_file() {
+        let t = |m| LibraryEntry::Track {
+            name: "a".into(),
+            path: "/a.mp3".into(),
+            metadata: meta(m, 1),
+        };
+        assert!(same_library(&[t(7)], &[t(7)]));
+        assert!(!same_library(&[t(7)], &[t(8)]));
+        assert!(!same_library(&[t(7)], &[]));
+    }
 }

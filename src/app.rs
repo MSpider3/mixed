@@ -957,11 +957,16 @@ impl App {
         self.library_rx = Some(library_rx);
         let dir = dir.to_string();
         let strip = self.config.strip_track_numbers;
+        let previous = self.library.clone();
         std::thread::spawn(move || {
             let path = Path::new(&dir);
             if path.is_dir() {
-                let lib = library::scan_library(path, strip);
-                let _ = library_tx.send(lib);
+                let lib = library::scan_library(path, strip, &previous);
+                // Nothing changed: drop the sender without sending, so the UI keeps
+                // its library and the cache file is not rewritten.
+                if previous.is_empty() || !library::same_library(&lib, &previous) {
+                    let _ = library_tx.send(lib);
+                }
             }
         });
     }
@@ -1054,9 +1059,10 @@ impl App {
     /// Rebuild only the UI-visible flat library (respects current directory level and
     /// the current playlist's enqueue state).
     pub fn rebuild_flat_library_view(&mut self) {
-        let entries = self.current_local_entries().to_vec();
-        self.flat_library = entries
-            .into_iter()
+        self.flat_library = self
+            .current_local_entries()
+            .iter()
+            .cloned()
             .map(|entry| {
                 let enqueued = entry.all_tracks_enqueued(&self.playlist.entry_ids);
                 let (tracks, duration_secs) = entry.totals();
