@@ -864,7 +864,7 @@ fn test_mixed_trackref_playlist_and_queue_rendering() {
     playlist.add(id_yt.clone(), meta_yt);
 
     assert_eq!(playlist.len(), 3);
-    assert_eq!(playlist.total_duration_secs(), 690);
+    assert_eq!(playlist.queue_view(false).secs_before.last(), Some(&690));
     assert!(playlist.entry_ids.contains(&id_local));
     assert!(playlist.entry_ids.contains(&id_spotify));
     assert!(playlist.entry_ids.contains(&id_yt));
@@ -881,7 +881,7 @@ fn test_mixed_trackref_playlist_and_queue_rendering() {
 
     // Visual items: verify folder header appears only for local track with parent
     {
-        let items = playlist.get_visual_items(true, false);
+        let items = playlist.get_visual_items(true);
         let mut header_names = Vec::new();
         for item in items.iter() {
             if let mixed::data::playlist::QueueVisualItem::Header { name } = item {

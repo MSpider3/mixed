@@ -252,10 +252,13 @@ impl App {
     ) -> Self {
         let awaiting = config.music_dir.is_none();
 
-        // Initialize ratatui-image picker
-        let picker = ratatui_image::picker::Picker::from_query_stdio()
-            .ok()
-            .or_else(|| Some(ratatui_image::picker::Picker::from_fontsize((8, 16))));
+        // Cover art: what `theme::detect_terminal` found, or halfblocks with a typical cell
+        let (protocol, cell) = crate::ui::theme::image_support();
+        let mut picker = ratatui_image::picker::Picker::from_fontsize(cell.unwrap_or((8, 16)));
+        if let Some(protocol) = protocol {
+            picker.set_protocol_type(protocol);
+        }
+        let picker = Some(picker);
 
         let visualizer_bars = Arc::new(RwLock::new(vec![0.0f32; 32]));
 
@@ -621,18 +624,7 @@ impl App {
                     }
                     self.buffering = false;
                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                    let title = self
-                        .playlist
-                        .current_entry()
-                        .map(|e| e.metadata.display_title(self.config.strip_track_numbers));
-                    match title {
-                        Some(title)
-                            if error == crate::audio::symphonia_source::OPUS_UNSUPPORTED =>
-                        {
-                            self.set_status(format!("Can't play {}: {}", title, error));
-                        }
-                        _ => self.set_status(format!("Playback error: {}", error)),
-                    }
+                    self.set_status(format!("Playback error: {}", error));
                     if self.consecutive_failures >= 3 {
                         self.stop();
                         self.set_status("Playback stopped: 3 consecutive track failures");

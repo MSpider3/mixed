@@ -43,15 +43,23 @@ impl RepeatMode {
 /// A visual item for folder-grouped queue rendering.
 #[derive(Debug, Clone)]
 pub enum QueueVisualItem {
-    Header {
-        name: String,
-    },
+    Header { name: String },
     Separator,
-    Track {
-        entry_idx: usize,
-        title: String,
-        duration: String,
-    },
+    Track { entry_idx: usize },
+}
+
+/// The queue as the queue panel lists it, rebuilt only when the queue changes,
+/// so drawing a frame does not walk the whole queue.
+#[derive(Debug, Clone, Default)]
+pub struct QueueView {
+    pub show_folders: bool,
+    pub items: Vec<QueueVisualItem>,
+    /// The row in `items` of each entry
+    pub row_of: Vec<usize>,
+    /// The play-order position of each entry
+    pub play_pos: Vec<usize>,
+    /// Seconds of the tracks before each play-order position (one more value than tracks)
+    pub secs_before: Vec<u64>,
 }
 
 /// A single entry in the playlist / queue.
@@ -82,7 +90,7 @@ pub struct Playlist {
     pub repeat: RepeatMode,
     pub shuffle: bool,
     pub play_order: Vec<usize>,
-    pub cached_visual_items: std::cell::RefCell<Option<(bool, bool, Vec<QueueVisualItem>)>>,
+    pub cached_visual_items: std::cell::RefCell<Option<QueueView>>,
     pub entry_ids: std::collections::HashSet<TrackRef>,
 }
 
@@ -411,81 +419,65 @@ impl Playlist {
         }
     }
 
-    pub fn get_visual_items(
-        &self,
-        show_folders: bool,
-        strip_track_numbers: bool,
-    ) -> std::cell::Ref<'_, [QueueVisualItem]> {
-        let is_cached =
-            if let Some((cached_show, cached_strip, _)) = &*self.cached_visual_items.borrow() {
-                *cached_show == show_folders && *cached_strip == strip_track_numbers
-            } else {
-                false
-            };
-
+    /// The queue panel's rows and lookups, from the cache when the queue is unchanged.
+    pub fn queue_view(&self, show_folders: bool) -> std::cell::Ref<'_, QueueView> {
+        let is_cached = self
+            .cached_visual_items
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| view.show_folders == show_folders);
         if !is_cached {
-            let mut cache = self.cached_visual_items.borrow_mut();
-            let mut items = Vec::new();
-            let mut prev_parent: Option<PathBuf> = None;
-            // Listed in play order: what plays next follows the current track.
-            for &idx in &self.play_order {
-                let Some(entry) = self.entries.get(idx) else {
-                    continue;
-                };
-                if show_folders {
-                    let parent = entry
-                        .id
-                        .local_path()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.to_path_buf());
-                    let same = match (&prev_parent, &parent) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => false,
-                    };
-                    if !same {
-                        if prev_parent.is_some() {
-                            items.push(QueueVisualItem::Separator);
-                        }
-                        if let Some(p) = &parent {
-                            let name = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Unknown")
-                                .to_string();
-                            items.push(QueueVisualItem::Header { name });
-                        }
-                        prev_parent = parent;
-                    }
-                }
-                items.push(QueueVisualItem::Track {
-                    entry_idx: idx,
-                    title: format!(
-                        "{} - {}",
-                        entry.metadata.display_title(strip_track_numbers),
-                        entry.metadata.display_artist()
-                    ),
-                    duration: "".to_string(),
-                });
-            }
-            *cache = Some((show_folders, strip_track_numbers, items));
+            *self.cached_visual_items.borrow_mut() = Some(self.build_queue_view(show_folders));
         }
-
-        std::cell::Ref::map(self.cached_visual_items.borrow(), |opt| {
-            &opt.as_ref().unwrap().2[..]
+        std::cell::Ref::map(self.cached_visual_items.borrow(), |view| {
+            view.as_ref().expect("filled above")
         })
     }
 
-    pub fn visual_to_real(
-        &self,
-        visual_idx: usize,
-        show_folders: bool,
-        strip_track_numbers: bool,
-    ) -> Option<usize> {
-        let items = self.get_visual_items(show_folders, strip_track_numbers);
-        items.get(visual_idx).and_then(|item| match item {
-            QueueVisualItem::Track { entry_idx, .. } => Some(*entry_idx),
-            _ => None,
-        })
+    fn build_queue_view(&self, show_folders: bool) -> QueueView {
+        let n = self.entries.len();
+        let mut view = QueueView {
+            show_folders,
+            row_of: vec![0; n],
+            play_pos: vec![usize::MAX; n],
+            secs_before: vec![0],
+            ..QueueView::default()
+        };
+        let mut prev_parent: Option<&std::path::Path> = None;
+        // Listed in play order: what plays next follows the current track.
+        for (pos, &idx) in self.play_order.iter().enumerate() {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            if show_folders {
+                let parent = entry.id.local_path().and_then(|p| p.parent());
+                if parent.is_none() || parent != prev_parent {
+                    if prev_parent.is_some() {
+                        view.items.push(QueueVisualItem::Separator);
+                    }
+                    if let Some(p) = parent {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+                        view.items.push(QueueVisualItem::Header { name });
+                    }
+                    prev_parent = parent;
+                }
+            }
+            view.row_of[idx] = view.items.len();
+            view.play_pos[idx] = pos;
+            let secs = entry.metadata.duration.map_or(0, |d| d.as_secs());
+            view.secs_before
+                .push(view.secs_before.last().copied().unwrap_or(0) + secs);
+            view.items.push(QueueVisualItem::Track { entry_idx: idx });
+        }
+        view
+    }
+
+    pub fn get_visual_items(&self, show_folders: bool) -> std::cell::Ref<'_, [QueueVisualItem]> {
+        std::cell::Ref::map(self.queue_view(show_folders), |view| &view.items[..])
     }
 
     pub fn ids(&self) -> Vec<TrackRef> {
@@ -510,15 +502,6 @@ impl Playlist {
         // Insert into play_order right after the current cursor
         let insert_at = (self.current + 1).min(self.play_order.len());
         self.play_order.insert(insert_at, new_real_idx);
-    }
-
-    /// Returns total duration of all queued tracks in whole seconds.
-    pub fn total_duration_secs(&self) -> u64 {
-        self.entries
-            .iter()
-            .filter_map(|e| e.metadata.duration)
-            .map(|d| d.as_secs())
-            .sum()
     }
 }
 
@@ -552,7 +535,7 @@ mod tests {
 
     fn listed_entries(playlist: &Playlist) -> Vec<usize> {
         playlist
-            .get_visual_items(false, false)
+            .get_visual_items(false)
             .iter()
             .filter_map(|item| match item {
                 QueueVisualItem::Track { entry_idx, .. } => Some(*entry_idx),
@@ -702,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn test_total_duration_secs() {
+    fn queue_view_sums_durations_and_maps_rows() {
         let mut playlist = Playlist::new();
         let m1 = TrackMetadata {
             duration: Some(std::time::Duration::from_secs(125)),
@@ -716,7 +699,18 @@ mod tests {
         playlist.add(PathBuf::from("t1.mp3"), m1);
         playlist.add(PathBuf::from("t2.mp3"), m2);
 
-        assert_eq!(playlist.total_duration_secs(), 200);
+        // Seconds before each play-order position, and the whole queue's at the end
+        assert_eq!(playlist.queue_view(false).secs_before, vec![0, 125, 200]);
+        playlist.play_next(PathBuf::from("t0.mp3"), TrackMetadata::default());
+        let view = playlist.queue_view(true);
+        assert_eq!(view.secs_before.last(), Some(&200));
+        // Each entry's row and play position match the listed order
+        for (row, item) in view.items.iter().enumerate() {
+            if let QueueVisualItem::Track { entry_idx } = item {
+                assert_eq!(view.row_of[*entry_idx], row);
+                assert_eq!(playlist.play_order[view.play_pos[*entry_idx]], *entry_idx);
+            }
+        }
     }
 
     #[test]

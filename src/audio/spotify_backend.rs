@@ -31,6 +31,10 @@ use librespot_playback::player::Player as LibrespotPlayer;
 
 #[cfg(feature = "spotify")]
 const SPOTIFY_BUFFER_CAPACITY: usize = 131_072;
+/// No audio for this long while playing means librespot stalled (a dropped connection
+/// it never reports); the track is then loaded again from where it stopped.
+#[cfg(feature = "spotify")]
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(feature = "spotify")]
 struct LibrespotPcmSink {
@@ -116,6 +120,12 @@ pub struct SpotifyBackend {
     load_attempts: u32,
     #[cfg(feature = "spotify")]
     start_position_ms: u32,
+    /// Last position heard from librespot, where a reload after a stall starts.
+    #[cfg(feature = "spotify")]
+    last_position_ms: u64,
+    /// Since when the buffer has been empty while playing.
+    #[cfg(feature = "spotify")]
+    empty_since: Option<std::time::Instant>,
     /// Answers to `fetch_lyrics`, not yet consumed: track URI and its lyrics, if any.
     #[cfg(feature = "spotify")]
     lyrics: Arc<Mutex<Vec<LyricsAnswer>>>,
@@ -391,6 +401,8 @@ impl SpotifyBackend {
                 connected: false,
                 load_attempts: 0,
                 start_position_ms: 0,
+                last_position_ms: 0,
+                empty_since: None,
                 lyrics: Arc::default(),
                 failure,
                 position,
@@ -509,6 +521,43 @@ impl SpotifyBackend {
         }
     }
 
+    /// Stall watchdog, called on every player loop: when the buffer stays empty while
+    /// the track plays for `STALL_LIMIT`, report a failure. `take_failure` then loads the
+    /// track again at the last position, and only gives up after `MAX_LOAD_ATTEMPTS`.
+    pub fn check_stall(&mut self, playing: bool, now: std::time::Instant) {
+        #[cfg(feature = "spotify")]
+        {
+            let starved = playing
+                && self
+                    .writer_holder
+                    .lock()
+                    .is_ok_and(|w| w.is_empty() && !w.is_ended());
+            if !starved {
+                self.empty_since = None;
+                return;
+            }
+            let since = *self.empty_since.get_or_insert(now);
+            if now.duration_since(since) < STALL_LIMIT {
+                return;
+            }
+            self.empty_since = None;
+            log::warn!(
+                "No Spotify audio for {:?}: loading the track again",
+                STALL_LIMIT
+            );
+            self.start_position_ms = u32::try_from(self.last_position_ms).unwrap_or(0);
+            if let Ok(mut f) = self.failure.lock() {
+                f.get_or_insert_with(|| {
+                    "Spotify stopped sending audio (the connection to Spotify stalled)".to_string()
+                });
+            }
+        }
+        #[cfg(not(feature = "spotify"))]
+        {
+            let _ = (playing, now);
+        }
+    }
+
     /// Take the latest position reported by librespot, corrected for the samples
     /// still queued in the ring buffer (decoded but not yet audible).
     pub fn take_position_ms(&mut self) -> Option<u64> {
@@ -517,7 +566,9 @@ impl SpotifyBackend {
             let pos = self.position.lock().ok().and_then(|mut p| p.take())?;
             let queued = self.writer_holder.lock().map(|w| w.len()).unwrap_or(0) as u64;
             // 44.1 kHz stereo: 88.2 samples per millisecond
-            Some(pos.saturating_sub(queued * 10 / 882))
+            let pos = pos.saturating_sub(queued * 10 / 882);
+            self.last_position_ms = pos;
+            Some(pos)
         }
         #[cfg(not(feature = "spotify"))]
         {
@@ -656,6 +707,8 @@ impl SpotifyBackend {
 
             self.load_attempts = 1;
             self.start_position_ms = position_ms;
+            self.last_position_ms = u64::from(position_ms);
+            self.empty_since = None;
 
             let Some(ref player) = self.player else {
                 return Err("Spotify player not initialized".into());
@@ -692,6 +745,8 @@ impl SpotifyBackend {
                 // Seeking back from the last seconds must not leave the old end mark
                 w.set_ended(false);
             }
+            self.last_position_ms = u64::from(position_ms);
+            self.empty_since = None;
             if let Some(ref player) = self.player {
                 player.seek(position_ms);
             }
@@ -742,5 +797,43 @@ mod tests {
             None
         );
         assert_eq!(lrc_from_spotify(b"not json"), None);
+    }
+
+    #[test]
+    fn a_stalled_spotify_track_is_reported_after_twenty_seconds_without_audio() {
+        let mut backend = SpotifyBackend::new();
+        let start = std::time::Instant::now();
+        backend.last_position_ms = 61_000;
+
+        // Paused, or audio still arriving: never a stall
+        backend.check_stall(false, start);
+        backend.check_stall(false, start + STALL_LIMIT * 2);
+        assert!(backend.take_failure().is_none());
+
+        // Empty while playing, but not yet for the whole limit
+        backend.check_stall(true, start);
+        backend.check_stall(true, start + STALL_LIMIT / 2);
+        assert!(backend.take_failure().is_none());
+
+        // Audio arriving restarts the count
+        backend.writer_holder.lock().unwrap().push(0.0).unwrap();
+        backend.check_stall(true, start + STALL_LIMIT);
+        assert!(backend.take_failure().is_none());
+        backend.writer_holder.lock().unwrap().flush();
+
+        // Empty for the whole limit while playing: a failure, and the reload starts where it stopped
+        let t = start + STALL_LIMIT * 3;
+        backend.check_stall(true, t);
+        backend.check_stall(true, t + STALL_LIMIT);
+        assert_eq!(backend.start_position_ms, 61_000);
+        assert!(backend
+            .take_failure()
+            .is_some_and(|e| e.contains("stalled")));
+
+        // The end of the track is not a stall
+        backend.writer_holder.lock().unwrap().set_ended(true);
+        backend.check_stall(true, t + STALL_LIMIT * 2);
+        backend.check_stall(true, t + STALL_LIMIT * 4);
+        assert!(backend.take_failure().is_none());
     }
 }

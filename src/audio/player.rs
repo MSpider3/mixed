@@ -423,7 +423,11 @@ impl Player {
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 }
 
-                // librespot reported the loaded track as unplayable
+                spotify_backend.check_stall(
+                    current_is_spotify && !was_finished && !is_paused_clone.load(Ordering::Acquire),
+                    std::time::Instant::now(),
+                );
+                // librespot reported the loaded track as unplayable, or it stalled
                 if let Some(error) = spotify_backend.take_failure() {
                     if current_is_spotify && !was_finished {
                         backend.stop();

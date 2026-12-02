@@ -168,6 +168,9 @@ fn draw_mini_now_playing(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(vec![line1, line2, line3]), area);
 }
 
+/// Narrowest terminal the panels are laid out in.
+const MIN_WIDTH: u16 = 50;
+
 /// Main render function — dispatches to the appropriate view inside a global two-pane layout.
 pub fn draw(f: &mut Frame, app: &mut App) {
     draw_screen(f, app);
@@ -178,16 +181,16 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     app.ui_bounds.reset();
     let size = f.area();
 
-    // Screen-size guard: the layout requires at least 90 columns and 10 rows to render correctly.
-    // On narrow or short terminals, show a friendly prompt instead of squashing the two-pane layout.
-    if size.width < 90 || size.height < 10 {
+    // Screen-size guard: below 50 columns or 10 rows the panels cannot be laid out
+    // (under 90 columns the art pane is left out). Show a prompt instead of squashing them.
+    if size.width < MIN_WIDTH || size.height < 10 {
         if size.width > 0 && size.height > 0 {
             let msg = format!(
-                "Terminal window is too small for two-pane layout.\n\n\
+                "Terminal window is too small.\n\n\
                  Current terminal: {} \u{00d7} {}\n\
-                 Recommended: at least 90 \u{00d7} 30\n\n\
+                 Needed: at least {} \u{00d7} 10\n\n\
                  Please increase the terminal window size.",
-                size.width, size.height
+                size.width, size.height, MIN_WIDTH
             );
             let widget = ratatui::widgets::Paragraph::new(msg)
                 .alignment(ratatui::layout::Alignment::Center)
@@ -292,8 +295,24 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         ])
         .split(right_area);
 
-    let right_content_area = right_layout[0];
+    let mut right_content_area = right_layout[0];
     let footer_area = right_layout[1];
+
+    // Without the art pane nothing else shows what plays: one line above the footer
+    if art_width == 0
+        && app.active_panel != ActivePanel::NowPlaying
+        && !app.playlist.is_empty()
+        && right_content_area.height > 6
+    {
+        right_content_area.height -= 1;
+        let line = Rect::new(
+            right_area.x + 2,
+            right_content_area.bottom(),
+            right_area.width.saturating_sub(4),
+            1,
+        );
+        draw_now_playing_line(f, app, line);
+    }
 
     // Wrap the right content pane in a layout with left and right margins (10%)
     let right_padded_layout = Layout::default()
@@ -906,15 +925,11 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // Where each track stands in the play order: before the playing one means played
-    let mut play_pos = vec![usize::MAX; app.playlist.len()];
-    for (pos, &entry_idx) in app.playlist.play_order.iter().enumerate() {
-        if let Some(slot) = play_pos.get_mut(entry_idx) {
-            *slot = pos;
-        }
-    }
+    // Rows, play positions and durations come from the queue's cache, not a walk per frame
+    let view = app.playlist.queue_view(app.show_folders);
     let playing_real = app.playlist.current_real_index();
     let current_pos = app.playlist.current;
+    let total_secs = view.secs_before.last().copied().unwrap_or(0);
 
     // Header: size of the queue, and what is still to come
     let n = app.playlist.len();
@@ -923,29 +938,19 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
             "  Queue  ·  {} {}  ·  {}",
             n,
             if n == 1 { "track" } else { "tracks" },
-            format_total(app.playlist.total_duration_secs())
+            format_total(total_secs)
         ),
         Style::default().fg(C_DIM),
     )];
     if playing_real.is_some() {
-        let up_next = app
-            .playlist
-            .play_order
-            .get(current_pos + 1..)
-            .unwrap_or(&[]);
-        let left_secs: u64 = up_next
-            .iter()
-            .filter_map(|&i| app.playlist.entries.get(i)?.metadata.duration)
-            .map(|d| d.as_secs())
-            .sum();
-        header.push(Span::styled(
-            format!(
-                "     up next {}  ·  {}",
-                up_next.len(),
-                format_total(left_secs)
-            ),
-            Style::default().fg(C_INACTIVE),
-        ));
+        let up_next = app.playlist.len().saturating_sub(current_pos + 1);
+        let left_secs =
+            total_secs.saturating_sub(view.secs_before.get(current_pos + 1).copied().unwrap_or(0));
+        let text = format!("     up next {}  ·  {}", up_next, format_total(left_secs));
+        // Left out rather than cut off where it does not fit
+        if header[0].width() + text.width() <= area.width as usize {
+            header.push(Span::styled(text, Style::default().fg(C_INACTIVE)));
+        }
     }
     f.render_widget(
         Paragraph::new(Line::from(header)),
@@ -1009,19 +1014,12 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     let list_area = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
-    let visual_items = app
-        .playlist
-        .get_visual_items(app.show_folders, app.config.strip_track_numbers);
+    let visual_items = &view.items;
     let visible_height = list_area.height as usize;
     let half = visible_height / 2;
 
     // Keep the cursor's row in the middle of the list
-    let highlighted_visual_idx = visual_items
-        .iter()
-        .position(|item| {
-            matches!(item, QueueVisualItem::Track { entry_idx, .. } if *entry_idx == app.queue_cursor)
-        })
-        .unwrap_or(0);
+    let highlighted_visual_idx = view.row_of.get(app.queue_cursor).copied().unwrap_or(0);
     let start = highlighted_visual_idx
         .saturating_sub(half)
         .min(visual_items.len().saturating_sub(1));
@@ -1050,7 +1048,10 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
                 let is_cursor = *entry_idx == app.queue_cursor;
                 let played = !is_playing
                     && playing_real.is_some()
-                    && play_pos.get(*entry_idx).is_some_and(|&p| p < current_pos);
+                    && view
+                        .play_pos
+                        .get(*entry_idx)
+                        .is_some_and(|&p| p < current_pos);
                 let source = match entry.id {
                     crate::data::track::TrackRef::Local(_) => crate::app::SourceTab::Local,
                     crate::data::track::TrackRef::Spotify(_) => crate::app::SourceTab::Spotify,
@@ -1082,7 +1083,7 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
                 let num = if is_playing {
                     "▶".to_string()
                 } else {
-                    (play_pos.get(*entry_idx).map_or(*entry_idx, |&p| p) + 1).to_string()
+                    (view.play_pos.get(*entry_idx).map_or(*entry_idx, |&p| p) + 1).to_string()
                 };
                 let mut spans = vec![Span::styled(
                     if is_playing { "▎" } else { " " },
@@ -1105,7 +1106,7 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     let total_items = visual_items.len();
-    drop(visual_items);
+    drop(view);
     app.ui_bounds.rows = rows;
 
     f.render_widget(Paragraph::new(display_lines), list_area);
@@ -1215,7 +1216,8 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Room for the name; the rest of the row holds counts or the track length
     let width = area.width.saturating_sub(1) as usize;
-    const INFO_W: usize = 22;
+    // Fits "999 tracks · 59 min 59 s"
+    const INFO_W: usize = 24;
     let mut list_items = Vec::new();
     let mut rows = Vec::new();
 
@@ -1260,7 +1262,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let info = if entry.is_dir() {
             format!(
-                "{} {}  ·  {}",
+                "{} {} · {}",
                 item.tracks,
                 if item.tracks == 1 { "track" } else { "tracks" },
                 format_total(item.duration_secs)
@@ -1789,7 +1791,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                     (
                         "📁 ",
                         format!(
-                            "{} {}  ·  {}",
+                            "{} {} · {}",
                             tracks,
                             if tracks == 1 { "track" } else { "tracks" },
                             format_total(secs)
@@ -1818,10 +1820,10 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 Span::styled(icon, style),
                 Span::styled(
-                    fit(entry.name(), width.saturating_sub(5 + 22).max(4)),
+                    fit(entry.name(), width.saturating_sub(5 + 24).max(4)),
                     style,
                 ),
-                Span::styled(fit_right(&info, 22), Style::default().fg(C_INACTIVE)),
+                Span::styled(fit_right(&info, 24), Style::default().fg(C_INACTIVE)),
             ])
         },
     );
@@ -2141,6 +2143,40 @@ fn draw_dir_input(f: &mut Frame, app: &App, area: Rect) {
 }
 
 // ─── Footer Tab Bar ────────────────────────────────────────────────────────
+/// What plays and how far, on one line: for terminals too narrow for the art pane.
+fn draw_now_playing_line(f: &mut Frame, app: &App, area: Rect) {
+    let Some(entry) = app.playlist.current_entry() else {
+        return;
+    };
+    let paused = app.player.as_ref().map(|p| p.is_paused()).unwrap_or(true);
+    let total = app.player.as_ref().map(|p| p.duration_ms()).unwrap_or(0);
+    let time = if app.buffering {
+        "buffering…".to_string()
+    } else {
+        format!(
+            "{} / {}",
+            format_time(app.display_elapsed_ms()),
+            format_time(total)
+        )
+    };
+    let w = area.width as usize;
+    let text_w = w.saturating_sub(time.width() + 4);
+    let title = entry.metadata.display_title(app.config.strip_track_numbers);
+    let what = format!("{} · {}", title, entry.metadata.display_artist());
+    let line = Line::from(vec![
+        Span::styled(
+            if paused { "⏸ " } else { "▶ " },
+            Style::default().fg(C_ACCENT2),
+        ),
+        Span::styled(fit(&what, text_w), Style::default().fg(C_FG)),
+        Span::styled(
+            fit_right(&time, w.saturating_sub(2 + text_w)),
+            Style::default().fg(C_DIM),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
 fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -2196,12 +2232,33 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(widget, source_area);
         }
 
-        // Row 1: F-key tabs bar
+        // Row 1: F-key tabs bar, in the widest form that fits
         let tabs = crate::app::tabs_for(app.source);
+        let icon = if app.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
+            "⏸"
+        } else {
+            "▶"
+        };
+        let shuffle = if app.playlist.shuffle { " ⤨" } else { "" };
+        let forms = [
+            (" | ", true, true),
+            ("  ", true, false),
+            (" ", true, false),
+            (" ", false, false),
+        ];
+        let fits = |&(sep, keys, icons): &(&str, bool, bool)| {
+            let labels: usize = tabs
+                .iter()
+                .map(|(key, label, _)| label.width() + if keys { key.width() + 1 } else { 0 })
+                .sum();
+            let icons_w = if icons { 3 + shuffle.width() } else { 0 };
+            labels + sep.width() * (tabs.len() - 1) + icons_w <= tabs_area.width as usize
+        };
+        let (sep, keys, icons) = forms.iter().copied().find(|f| fits(f)).unwrap_or(forms[3]);
         let mut spans = Vec::new();
         for (i, (key, label, panel)) in tabs.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" | ", Style::default().fg(C_DIM)));
+                spans.push(Span::styled(sep, Style::default().fg(C_DIM)));
             }
             let style = if *panel == app.active_panel {
                 Style::default()
@@ -2210,25 +2267,22 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Style::default().fg(C_DIM)
             };
-            spans.push(Span::styled(format!("{} {}", key, label), style));
+            let text = if keys {
+                format!("{} {}", key, label)
+            } else {
+                label.to_string()
+            };
+            spans.push(Span::styled(text, style));
         }
-
-        // Play/Pause icon
-        let status_icon = if app.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
-            "⏸"
-        } else {
-            "▶"
-        };
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            status_icon,
-            Style::default().fg(accent_for(app.source)),
-        ));
-
-        // Shuffle icon
-        if app.playlist.shuffle {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled("⤨", Style::default().fg(C_ACCENT2)));
+        if icons {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                icon,
+                Style::default().fg(accent_for(app.source)),
+            ));
+            if !shuffle.is_empty() {
+                spans.push(Span::styled(shuffle, Style::default().fg(C_ACCENT2)));
+            }
         }
 
         let line = Line::from(spans);

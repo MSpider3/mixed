@@ -289,6 +289,10 @@ fn ranked(mut found: Vec<LyricsCandidate>, query: &LyricsQuery) -> Vec<LyricsCan
     if let Some(genius) = found.iter().find(|c| c.provider == "Genius").cloned() {
         for candidate in found.iter_mut().filter(|c| c.provider != "Genius") {
             if let Some(filled) = genius::fill_masked_words(&candidate.text, &genius.text) {
+                log::info!(
+                    "Masked words in {} lyrics filled from Genius",
+                    candidate.provider
+                );
                 candidate.text = filled;
             }
         }

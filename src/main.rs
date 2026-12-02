@@ -172,14 +172,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // when music is playing, then drops back to 0% CPU when paused.
     let (vis_wake_tx, vis_wake_rx) = crossbeam_channel::bounded::<()>(1);
 
-    // Create app
-    let mut app = App::new(config, media_cmd_tx, vis_wake_tx);
-
     // Try to restore previous session (deferred if player_loading; handled in select! loop)
     // Note: Actually deferred now, will load when player finishes initializing
 
-    // Before the event thread starts reading the terminal, which would eat the replies
+    // Before the event thread starts reading the terminal, which would eat the replies,
+    // and before App::new, which sets up the cover art from what it finds
     mixed::ui::theme::detect_terminal();
+
+    // Create app
+    let mut app = App::new(config, media_cmd_tx, vis_wake_tx);
 
     // SIGINT, SIGTERM and SIGHUP (terminal window closed) end the loop below, so the
     // session is saved; without it the queue of an earlier run would come back.

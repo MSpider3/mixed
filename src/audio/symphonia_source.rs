@@ -10,14 +10,24 @@ use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
 
-/// symphonia has no Opus decoder; this is the reason shown to the user.
-pub const OPUS_UNSUPPORTED: &str = "Opus isn't supported yet";
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 use symphonia::default::get_probe;
+
+/// symphonia's decoders plus libopus for Opus, which symphonia 0.5 cannot decode.
+fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
+    static CODECS: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> =
+        std::sync::OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = symphonia::core::codecs::CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
 
 /// Where a source reports that it stopped on an error rather than at the end of the track.
 pub type SourceError = Arc<Mutex<Option<String>>>;
@@ -207,15 +217,9 @@ impl SymphoniaSource {
                 None
             };
 
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codecs()
             .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|e| {
-                if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
-                    OPUS_UNSUPPORTED.to_string()
-                } else {
-                    format!("Failed to instantiate codec decoder: {}", e)
-                }
-            })?;
+            .map_err(|e| format!("Failed to instantiate codec decoder: {}", e))?;
 
         let mut source = Self {
             format,
@@ -395,5 +399,70 @@ mod tests {
         // Time base in milliseconds, 48 kHz audio
         let ms = Some(TimeBase::new(1, 1000));
         assert_eq!(frames_to_discard(2000, 1000, ms, 48000), 48000);
+    }
+
+    /// A stereo WAV with a tone on the left channel and silence on the right.
+    fn left_only_wav(path: &Path) {
+        let (rate, frames) = (44_100u32, 44_100u32 * 3);
+        let data_len = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            let left = ((t * 440.0 * std::f32::consts::TAU).sin() * 16_000.0) as i16;
+            wav.extend_from_slice(&left.to_le_bytes());
+            wav.extend_from_slice(&0i16.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    /// After seeks to odd positions the tone must still come out on the left only.
+    fn assert_left_stays_left(path: &Path) {
+        let mut source = SymphoniaSource::open_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(source.channels(), 2, "{}", path.display());
+        for ms in [0u64, 333, 1_001, 777, 1_234, 2_009, 50] {
+            source.try_seek(Duration::from_millis(ms)).unwrap();
+            let samples: Vec<f32> = source.by_ref().skip(4_000).take(8_000).collect();
+            assert_eq!(samples.len(), 8_000, "{} at {ms} ms", path.display());
+            let energy = |channel: usize| -> f32 {
+                samples
+                    .iter()
+                    .skip(channel)
+                    .step_by(2)
+                    .map(|s| s.abs())
+                    .sum()
+            };
+            let (left, right) = (energy(0), energy(1));
+            assert!(
+                right < left * 0.05,
+                "{} at {ms} ms: left {left}, right {right}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn seeking_keeps_the_left_channel_on_the_left() {
+        let path = std::env::temp_dir().join(format!("mixed_left_{}.wav", std::process::id()));
+        left_only_wav(&path);
+        assert_left_stays_left(&path);
+        std::fs::remove_file(&path).ok();
+        // Other formats, made from that file (e.g. with ffmpeg): MIXED_LR_FILES=a.opus:b.mp3
+        if let Ok(files) = std::env::var("MIXED_LR_FILES") {
+            for file in files.split(':').filter(|f| !f.is_empty()) {
+                assert_left_stays_left(Path::new(file));
+            }
+        }
     }
 }

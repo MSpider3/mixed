@@ -143,10 +143,14 @@ pub async fn lookup(
         .collect())
 }
 
-/// What `fill_masked_words` sees of a line's text: the word runs, tags aside.
+/// LRC tags: `[00:01.00]` at line starts, `<00:01.00>` before words or syllables.
+fn tag_regex() -> Option<Regex> {
+    Regex::new(r"\[[^\]]*\]|<[^>]*>").ok()
+}
+
+/// A word: letters, digits, `'` and the `*` of masked letters.
 fn word_regex() -> Option<Regex> {
-    // LRC tags `[00:01.00]` and `<00:01.00>` pass through; a word is letters, digits, `'` and `*`
-    Regex::new(r"\[[^\]]*\]|<[^>]*>|[\p{L}\p{N}'’*]+").ok()
+    Regex::new(r"[\p{L}\p{N}'’*]+").ok()
 }
 
 fn normalized(word: &str) -> String {
@@ -156,46 +160,117 @@ fn normalized(word: &str) -> String {
         .collect()
 }
 
-/// True if `word` (maybe with `*` for hidden letters) can be the uncensored `full`.
+/// True if `word`, where each run of `*` hides one or more letters, can be `full`.
 fn mask_matches(word: &str, full: &str) -> bool {
-    let (word, full) = (normalized(word), normalized(full));
-    let mut pattern = String::from("^");
-    let mut stars = false;
-    for c in word.chars() {
-        if c == '*' {
-            if !stars {
-                pattern.push_str(r"[\p{L}\p{N}']+");
+    fn fits(mask: &[char], full: &[char]) -> bool {
+        match mask.split_first() {
+            None => full.is_empty(),
+            Some(('*', _)) => {
+                let rest = &mask[mask.iter().take_while(|&&c| c == '*').count()..];
+                (1..=full.len()).any(|n| fits(rest, &full[n..]))
             }
-            stars = true;
-        } else {
-            stars = false;
-            pattern.push_str(&regex::escape(&c.to_string()));
+            Some((c, rest)) => full.first() == Some(c) && fits(rest, &full[1..]),
         }
     }
-    pattern.push('$');
-    Regex::new(&pattern).is_ok_and(|re| re.is_match(&full))
+    let mask: Vec<char> = normalized(word).chars().collect();
+    let full: Vec<char> = normalized(full).chars().collect();
+    !full.contains(&'*') && fits(&mask, &full)
 }
 
-fn words_of<'a>(line: &'a str, re: &Regex) -> Vec<&'a str> {
-    re.find_iter(line)
-        .map(|m| m.as_str())
-        .filter(|w| !w.starts_with(['[', '<']))
-        .collect()
+/// A lyrics word agrees with a Genius word: equal, or a mask that fits it.
+fn agrees(word: &str, genius: &str) -> bool {
+    if word.contains('*') {
+        mask_matches(word, genius)
+    } else {
+        normalized(word) == normalized(genius)
+    }
 }
 
-/// The Genius line that `masked` (a line holding words like `f***`) is, if one
-/// agrees word for word with the unmasked words and fits the masked ones.
-fn find_uncensored<'a>(masked: &[&str], genius: &'a [Vec<&'a str>]) -> Option<&'a Vec<&'a str>> {
-    genius.iter().find(|candidate| {
-        candidate.len() == masked.len()
-            && masked.iter().zip(candidate.iter()).all(|(m, g)| {
-                if m.contains('*') {
-                    mask_matches(m, g)
-                } else {
-                    normalized(m) == normalized(g)
-                }
+/// The Genius word hidden by the masked `words[i]`: the one that fits the mask where the
+/// most neighbouring words agree, in a row on either side. At least two neighbours must
+/// agree (every other word of a shorter line), and places that agree as well but give
+/// another word make it unsure: `None` then.
+fn uncensor<'g>(words: &[&str], i: usize, genius: &[&'g str]) -> Option<&'g str> {
+    let needed = (words.len() - 1).min(2);
+    let mut best: Option<(usize, &str)> = None;
+    let mut unsure = false;
+    for (j, &candidate) in genius.iter().enumerate() {
+        if !mask_matches(words[i], candidate) {
+            continue;
+        }
+        let left = (1..=i.min(j))
+            .take_while(|&d| agrees(words[i - d], genius[j - d]))
+            .count();
+        let right = (1..)
+            .take_while(|&d| {
+                i + d < words.len() && j + d < genius.len() && agrees(words[i + d], genius[j + d])
             })
-    })
+            .count();
+        let score = left + right;
+        match best {
+            Some((top, word)) if score == top => {
+                unsure |= normalized(word) != normalized(candidate);
+            }
+            Some((top, _)) if score < top => {}
+            _ => {
+                best = Some((score, candidate));
+                unsure = false;
+            }
+        }
+    }
+    best.filter(|&(score, _)| score >= needed.max(1) && !unsure)
+        .map(|(_, word)| word)
+}
+
+/// `word` with the case of the masked word it replaces (`F**k` → `Fuck`).
+fn with_case_of(word: &str, masked: &str) -> String {
+    let upper = masked.chars().next().is_some_and(char::is_uppercase);
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) if upper => first.to_uppercase().chain(chars).collect(),
+        _ => word.to_string(),
+    }
+}
+
+/// One line with its masked words filled, or `None` if none could be.
+fn fill_line(line: &str, genius: &[&str], re: &Regexes) -> Option<String> {
+    // Words as sung: a word split into timed syllables is joined again
+    let plain = re.tags.replace_all(line, "");
+    let words: Vec<&str> = re.words.find_iter(&plain).map(|m| m.as_str()).collect();
+    let masked: Vec<usize> = (0..words.len())
+        .filter(|&i| words[i].contains('*'))
+        .collect();
+    // The line's own masked words, tags passed over; a mask split by a tag is left alone
+    let is_masked =
+        |m: &regex::Match| !m.as_str().starts_with(['[', '<']) && m.as_str().contains('*');
+    if re.both.find_iter(line).filter(is_masked).count() != masked.len() {
+        return None;
+    }
+    let mut fills = masked
+        .iter()
+        .map(|&i| uncensor(&words, i, genius).map(|w| with_case_of(w, words[i])));
+    let mut changed = false;
+    let out = re.both.replace_all(line, |c: &regex::Captures| {
+        let found = &c[0];
+        if found.starts_with(['[', '<']) || !found.contains('*') {
+            return found.to_string();
+        }
+        match fills.next().flatten() {
+            Some(word) => {
+                changed = true;
+                word
+            }
+            None => found.to_string(),
+        }
+    });
+    changed.then(|| out.into_owned())
+}
+
+struct Regexes {
+    tags: Regex,
+    words: Regex,
+    /// Tags or words, in the order they come
+    both: Regex,
 }
 
 /// The lyrics with every masked word (`f***`, `s**t`, `****`) replaced by the
@@ -204,41 +279,24 @@ pub fn fill_masked_words(lyrics: &str, genius: &str) -> Option<String> {
     if !lyrics.contains('*') {
         return None;
     }
-    let re = word_regex()?;
-    let genius_lines: Vec<Vec<&str>> = genius
-        .lines()
-        .map(|l| words_of(l, &re))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let (tags, words) = (tag_regex()?, word_regex()?);
+    let both = Regex::new(&format!("{}|{}", tags.as_str(), words.as_str())).ok()?;
+    let re = Regexes { tags, words, both };
+    // Section names such as [Chorus] are not sung
+    let genius = re.tags.replace_all(genius, "");
+    let genius_words: Vec<&str> = re.words.find_iter(&genius).map(|m| m.as_str()).collect();
     let mut changed = false;
-    let mut out = Vec::new();
-    for line in lyrics.lines() {
-        let words = words_of(line, &re);
-        let uncensored = words
-            .iter()
-            .any(|w| w.contains('*'))
-            .then(|| find_uncensored(&words, &genius_lines))
-            .flatten();
-        let Some(uncensored) = uncensored else {
-            out.push(line.to_string());
-            continue;
-        };
-        let mut index = 0;
-        let filled = re.replace_all(line, |m: &regex::Captures| {
-            let found = m[0].to_string();
-            if found.starts_with(['[', '<']) {
-                return found;
-            }
-            index += 1;
-            if found.contains('*') {
-                changed = true;
-                uncensored[index - 1].to_string()
-            } else {
-                found
-            }
-        });
-        out.push(filled.into_owned());
-    }
+    let out: Vec<String> = lyrics
+        .lines()
+        .map(|line| {
+            let filled = line
+                .contains('*')
+                .then(|| fill_line(line, &genius_words, &re))
+                .flatten();
+            changed |= filled.is_some();
+            filled.unwrap_or_else(|| line.to_string())
+        })
+        .collect();
     changed.then(|| {
         let mut text = out.join("\n");
         if lyrics.ends_with('\n') {
@@ -298,5 +356,43 @@ mod tests {
         // Nothing masked, or nothing to fill from
         assert_eq!(fill_masked_words("plain words", genius), None);
         assert_eq!(fill_masked_words("Totally f*** different", genius), None);
+    }
+
+    #[test]
+    fn masked_words_are_found_by_their_neighbours() {
+        let genius = "[Verse 1]\nFinesse a nigga with some counterfeits\n\
+                      And I'm like, \"Fuck you!\" Ooh, ooh, ooh\n'99, nigga\nWho that nigga thinkin'";
+        // Syllables split by times, and a Genius line with other ad-libs
+        let synced = "[00:11.32]<00:11.32>Fin<00:11.60>esse <00:11.79>a <00:11.98>**** <00:12.36>with <00:12.58>some\n\
+                      [00:11.78]<00:11.78>And <00:11.96>I'm <00:12.14>Like  <00:12.59>\"F**k <00:12.82>you \" <00:13.45>(Ooo)\n\
+                      [00:08.99]'99, ****\n";
+        assert_eq!(
+            fill_masked_words(synced, genius).unwrap(),
+            "[00:11.32]<00:11.32>Fin<00:11.60>esse <00:11.79>a <00:11.98>nigga <00:12.36>with <00:12.58>some\n\
+             [00:11.78]<00:11.78>And <00:11.96>I'm <00:12.14>Like  <00:12.59>\"Fuck <00:12.82>you \" <00:13.45>(Ooo)\n\
+             [00:08.99]'99, nigga\n"
+        );
+    }
+
+    #[test]
+    fn unsure_masks_stay_masked() {
+        // The same neighbours give two different words: left as it was
+        let genius = "Get the fuck out\nGet the hell out";
+        assert_eq!(fill_masked_words("Get the **** out", genius), None);
+        // One agreeing neighbour is not enough in a longer line
+        assert_eq!(
+            fill_masked_words("Totally the **** here", "and the hell now"),
+            None
+        );
+        // A mask split by a syllable time is left alone
+        assert_eq!(
+            fill_masked_words("<00:01.00>f*<00:01.20>*k you", "fuck you"),
+            None
+        );
+        assert!(
+            mask_matches("s**t", "Shit")
+                && !mask_matches("s**t", "st")
+                && !mask_matches("f***", "fuck*")
+        );
     }
 }
