@@ -153,6 +153,8 @@ pub struct App {
     pub status_msg: Option<String>,
     pub status_msg_at: Option<std::time::Instant>,
     pub stopped: bool,
+    /// Pause pressed while a track was still loading; applied once it is loaded.
+    pending_pause: bool,
     pub pending_seek: Option<std::time::Duration>,
     pub last_seek_input: Option<std::time::Instant>,
 
@@ -162,6 +164,10 @@ pub struct App {
     // -- Image Picker --
     pub picker: Option<ratatui_image::picker::Picker>,
     pub current_cover_protocol: Option<ratatui_image::protocol::StatefulProtocol>,
+    /// Decoded cover of the current track, kept to rebuild the protocol on resize.
+    pub cover_image: Option<image::DynamicImage>,
+    cover_rx: Option<crossbeam_channel::Receiver<CoverResult>>,
+    cover_generation: u64,
     /// Last /tmp cover art PNG path — tracked for cleanup on track change.
     pub last_cover_tmp_path: Option<String>,
 
@@ -278,6 +284,7 @@ impl App {
             refresh_needed: true,
             terminal_focused: true,
             player_loading: true,
+            pending_pause: false,
             player_rx: Some(player_rx),
             player_event_rx: None,
             load_generation: 0,
@@ -314,6 +321,9 @@ impl App {
             fuzzy_matcher: fuzzy_matcher::skim::SkimMatcherV2::default(),
             picker,
             current_cover_protocol: None,
+            cover_image: None,
+            cover_rx: None,
+            cover_generation: 0,
             last_cover_tmp_path: None,
             source: SourceTab::Local,
             source_memory: [
@@ -440,18 +450,24 @@ impl App {
 
             std::thread::spawn(move || {
                 let mut engine = VisualizerEngine::new(2048, 32);
-                static SILENCE: [f32; 2048] = [0.0f32; 2048];
                 // Pre-allocated scratch buffer reused every frame — eliminates the
                 // 8 KB Vec<f32> heap allocation that read_latest() previously caused
                 // ~30 times per second. (Item 9)
                 let mut sample_scratch = vec![0.0f32; 2048];
+                let mut idle = false;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(34));
+                    // Idle (not playing, bars at rest): poll slowly and leave the UI asleep.
+                    let nap = if idle { 150 } else { 34 };
+                    std::thread::sleep(std::time::Duration::from_millis(nap));
 
                     let playing = is_playing.load(Ordering::Acquire);
                     let paused = is_paused.load(Ordering::Acquire);
+                    let active = playing && !paused;
+                    if idle && !active {
+                        continue;
+                    }
 
-                    if playing && !paused {
+                    if active {
                         if let Ok(buf) = sample_buffer.lock() {
                             buf.read_latest_into(&mut sample_scratch);
                             let sr = buf.sample_rate;
@@ -459,9 +475,10 @@ impl App {
                             engine.process(&sample_scratch, sr);
                         }
                     } else {
-                        // Decay the visualizer bars by feeding silence.
-                        engine.process(&SILENCE, 44100);
+                        // Fall to rest; `decay` reaches exactly zero, unlike silence input.
+                        engine.decay();
                     }
+                    idle = !active && engine.bars.iter().all(|&b| b == 0.0);
 
                     // Publish the new bar data. try_write() is non-blocking:
                     // if the render loop currently holds a read lock (i.e., is
@@ -504,6 +521,11 @@ impl App {
                 if generation == self.load_generation {
                     self.buffering = false;
                     self.consecutive_failures = 0;
+                    if std::mem::take(&mut self.pending_pause) {
+                        if let Some(p) = self.player.as_mut() {
+                            p.pause();
+                        }
+                    }
                     self.refresh_needed = true;
                 }
             }
@@ -674,6 +696,9 @@ impl App {
         if let Some(player) = self.player.as_mut() {
             let _ = player.load_with_pos_and_duration(input, None, duration_ms);
             self.load_generation = player.generation;
+            if std::mem::take(&mut self.pending_pause) {
+                player.pause();
+            }
         }
         self.load_lyrics_for_current();
         self.generate_cover_art_protocol();
@@ -866,6 +891,8 @@ impl App {
                     view.loading = false;
                     view.error = Some(error.clone());
                 }
+                // The pending enqueue's remaining pages will not arrive
+                self.pending_container_enqueue = None;
                 self.set_status(format!("Remote error: {}", error));
                 self.refresh_needed = true;
             }
@@ -1033,18 +1060,18 @@ impl App {
 
     /// Load a saved session, restoring the queue and seeking to saved position.
     pub fn load_session(&mut self) {
-        if let Some(state) = session::load_session() {
-            // Rebuild playlist from saved entries if present, else fallback to legacy paths
-            // Where the saved current track lands once missing files are left out
-            let mut current = state.current_index;
+        if let Some(mut state) = session::load_session() {
+            // Rebuild playlist from saved entries if present, else fallback to legacy paths.
+            // `new_index[old]` is where a saved entry landed once missing files are left out.
+            let mut new_index: Vec<Option<usize>> = Vec::new();
             if !state.queue.is_empty() {
-                for (index, entry) in state.queue.into_iter().enumerate() {
-                    if index == state.current_index {
-                        current = self.playlist.len();
-                    }
+                for entry in std::mem::take(&mut state.queue) {
                     // Remote tracks are restored without network calls
                     if entry.id.local_path().is_none_or(|path| path.exists()) {
+                        new_index.push(Some(self.playlist.len()));
                         self.playlist.add(entry.id, entry.metadata);
+                    } else {
+                        new_index.push(None);
                     }
                 }
             } else {
@@ -1052,18 +1079,48 @@ impl App {
                 let items: Vec<_> = state
                     .playlist_paths
                     .par_iter()
-                    .filter(|p| p.exists())
-                    .map(|p| (p.clone(), metadata::read_metadata(p)))
+                    .map(|p| p.exists().then(|| (p.clone(), metadata::read_metadata(p))))
                     .collect();
-                for (path, meta) in items {
-                    self.playlist.add(path, meta);
+                for item in items {
+                    match item {
+                        Some((path, meta)) => {
+                            new_index.push(Some(self.playlist.len()));
+                            self.playlist.add(path, meta);
+                        }
+                        None => new_index.push(None),
+                    }
                 }
             }
 
+            let current = new_index.get(state.current_index).copied().flatten();
+            if current.is_none() {
+                // The saved track is gone: start at the top, paused, from the beginning
+                state.position_ms = 0;
+                state.was_playing = false;
+            }
+
             if !self.playlist.is_empty() {
-                self.playlist.current = current.min(self.playlist.len() - 1);
+                let current = current.unwrap_or(0).min(self.playlist.len() - 1);
                 self.playlist.repeat = state.repeat_mode;
-                self.playlist.set_shuffle(state.shuffle);
+                let order: Vec<usize> = state
+                    .play_order
+                    .iter()
+                    .filter_map(|&old| new_index.get(old).copied().flatten())
+                    .collect();
+                let mut seen = vec![false; self.playlist.len()];
+                let valid_order = order.len() == self.playlist.len()
+                    && order
+                        .iter()
+                        .all(|&i| !std::mem::replace(&mut seen[i], true));
+                if valid_order {
+                    // Keeps "play next" and the shuffle order across restarts
+                    self.playlist.shuffle = state.shuffle;
+                    self.playlist.current = order.iter().position(|&i| i == current).unwrap_or(0);
+                    self.playlist.play_order = order;
+                } else {
+                    self.playlist.current = current;
+                    self.playlist.set_shuffle(state.shuffle);
+                }
                 if let Some(p) = self.player.as_mut() {
                     p.set_volume(state.volume)
                 };
@@ -1135,6 +1192,7 @@ impl App {
             queue: self.playlist.entries.clone(),
             playlist_paths: self.playlist.paths(),
             current_index: self.playlist.current_real_index().unwrap_or(0),
+            play_order: self.playlist.play_order.clone(),
             position_ms: self.player().map(|p| p.elapsed_ms()).unwrap_or(0),
             was_playing: self.player().map(|p| p.is_playing()).unwrap_or(false),
             volume: self.player().map(|p| p.volume()).unwrap_or(100),
@@ -1156,111 +1214,110 @@ impl App {
         };
     }
 
+    /// Start loading the cover of the current track. Decoding and the PNG save run on a
+    /// worker thread; `poll_cover` installs the result.
     pub fn generate_cover_art_protocol(&mut self) {
-        // Clean up the previous cover art cache file
-        if let Some(old_path) = self.last_cover_tmp_path.take() {
-            let _ = std::fs::remove_file(&old_path);
-        }
         self.current_cover_protocol = None;
-        let mut extracted_art_path = String::new();
+        self.cover_image = None;
+        self.cover_generation = self.cover_generation.wrapping_add(1);
+        let generation = self.cover_generation;
 
-        // Resolve the path of the currently playing track.
-        // Cover art is NOT stored in TrackMetadata (stripped at scan-time to save RAM).
-        // We read it lazily here — once per track change — via a targeted lofty probe.
-        let track_path = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.id.local_path().map(|p| p.to_path_buf()));
-        let title_key = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.metadata.title.clone())
+        let Some(entry) = self.playlist.current_entry() else {
+            self.cover_rx = None;
+            self.push_cover_art_url(String::new());
+            return;
+        };
+        let local = entry.id.local_path().map(|p| p.to_path_buf());
+        let title_key = entry
+            .metadata
+            .title
+            .clone()
             .unwrap_or_else(|| "unknown".to_string());
+        let remote_url = entry
+            .metadata
+            .cover_url
+            .as_deref()
+            .map(crate::sources::youtube::full_size_cover);
 
-        if let Some(path) = track_path {
-            if let Some(cover_bytes) = metadata::read_cover_art(&path) {
-                let reader = image::ImageReader::new(std::io::Cursor::new(&cover_bytes));
-                let dyn_img = reader.with_guessed_format().ok().and_then(|mut r| {
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    r.limits(limits);
-                    r.decode().ok()
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if let Some(path) = local {
+            self.cover_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(load_local_cover(generation, &path, &title_key));
+            });
+        } else if let Some(cover_url) = remote_url {
+            let cached_path = remote_cover_cache_path(&cover_url);
+            if cached_path.exists() {
+                self.cover_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let image = image::open(&cached_path).ok();
+                    let _ = tx.send(CoverResult {
+                        generation,
+                        art_path: image.is_some().then_some(cached_path),
+                        image,
+                        is_temp: false,
+                    });
                 });
-
-                if let Some(dyn_img) = dyn_img {
-                    // Resolve XDG/platform cache directory for cover art files
-                    let cache_dir = directories::ProjectDirs::from("", "", "mixed")
-                        .map(|p| p.cache_dir().to_path_buf())
-                        .unwrap_or_else(|| {
-                            let user =
-                                std::env::var("USER").unwrap_or_else(|_| "default".to_string());
-                            let dir = std::env::temp_dir().join(format!("mixed-{}", user));
-                            let _ = std::fs::create_dir_all(&dir);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &dir,
-                                    std::fs::Permissions::from_mode(0o700),
-                                );
-                            }
-                            dir
-                        });
-                    let _ = std::fs::create_dir_all(&cache_dir);
-
-                    let cover_input = format!("{}:{}", path.display(), title_key);
-                    let cover_hash = crate::utils::hash::fnv1a_hex(&cover_input);
-                    let tmp_path = cache_dir.join(format!("mixed_cover_{}.png", cover_hash));
-
-                    // Save BEFORE moving dyn_img into the protocol (move drops pixel buffer)
-                    if dyn_img.save(&tmp_path).is_ok() {
-                        extracted_art_path = format!("file://{}", tmp_path.display());
-                        self.last_cover_tmp_path = Some(tmp_path.to_string_lossy().into_owned());
-                    }
-
-                    // Move dyn_img (no clone) — pixel buffer freed after protocol creation
-                    if let Some(ref picker) = self.picker {
-                        self.current_cover_protocol = Some(picker.new_resize_protocol(dyn_img));
-                    }
+            } else {
+                self.cover_rx = None;
+                self.push_cover_art_url(String::new());
+                if let Some(ref rt) = self.source_runtime {
+                    let _ = rt.send(crate::sources::SourceRequest::FetchCover { url: cover_url });
                 }
             }
-        } else if let Some(cover_url) = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.metadata.cover_url.as_deref())
-            .map(crate::sources::youtube::full_size_cover)
-        {
-            let cover_hash = crate::utils::hash::fnv1a_hex(&cover_url);
-            let cache_dir = directories::ProjectDirs::from("", "", "mixed")
-                .map(|p| p.cache_dir().to_path_buf())
-                .unwrap_or_else(std::env::temp_dir)
-                .join("covers");
-            let cached_path = cache_dir.join(format!("{}.jpg", cover_hash));
-            if cached_path.exists() {
-                if let Ok(dyn_img) = image::open(&cached_path) {
-                    extracted_art_path = format!("file://{}", cached_path.display());
-                    if let Some(ref picker) = self.picker {
-                        self.current_cover_protocol = Some(picker.new_resize_protocol(dyn_img));
-                    }
-                }
-            } else if let Some(ref rt) = self.source_runtime {
-                let _ = rt.send(crate::sources::SourceRequest::FetchCover { url: cover_url });
+        } else {
+            self.cover_rx = None;
+            self.push_cover_art_url(String::new());
+        }
+    }
+
+    /// Install a finished cover load (called every tick).
+    fn poll_cover(&mut self) {
+        let Some(result) = self.cover_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.cover_rx = None;
+        if result.generation != self.cover_generation {
+            return;
+        }
+        // A new temp cover replaces (and cleans up) the previous one
+        let new_temp = result.is_temp.then(|| result.art_path.clone()).flatten();
+        if let Some(old) = self.last_cover_tmp_path.take() {
+            if new_temp.as_deref().map(|p| p.to_string_lossy()) != Some(old.as_str().into()) {
+                let _ = std::fs::remove_file(&old);
             }
         }
+        self.last_cover_tmp_path = new_temp.map(|p| p.to_string_lossy().into_owned());
+        self.cover_image = result.image;
+        self.rebuild_cover_protocol();
+        self.push_cover_art_url(result.art_path.map(|p| file_url(&p)).unwrap_or_default());
+        self.refresh_needed = true;
+    }
 
-        // Push updated art URL to MPRIS (Linux only)
+    /// Rebuild the render protocol from the decoded cover (e.g. after a resize).
+    pub fn rebuild_cover_protocol(&mut self) {
+        self.current_cover_protocol = match (&self.picker, &self.cover_image) {
+            (Some(picker), Some(img)) => Some(picker.new_resize_protocol(img.clone())),
+            _ => None,
+        };
+    }
+
+    /// Push the cover's URL to MPRIS (Linux only).
+    fn push_cover_art_url(&mut self, art_url: String) {
         #[cfg(target_os = "linux")]
         if let Some(ref state) = self.mpris_state {
             if let Ok(mut meta) = state.metadata.write() {
-                meta.art_url = extracted_art_path;
+                meta.art_url = art_url;
             }
             self.trigger_mpris_update();
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = art_url;
     }
 
     pub fn play_current(&mut self) {
         self.stopped = false;
+        self.pending_pause = false;
         self.prefetched_video_id = None;
         self.prefetched_spotify_uri = None;
         self.streaming = None;
@@ -1346,9 +1403,7 @@ impl App {
                     self.set_now_playing_meta();
                     self.queue_cursor = self.playlist.current_real_index().unwrap_or(0);
                     if !self.spotify_view.connected {
-                        if let Some(player) = self.player.as_mut() {
-                            player.stop();
-                        }
+                        self.stop();
                         self.buffering = false;
                         self.set_status(
                             "Spotify not connected. Switch to Spotify (Ctrl+2/Alt+2) to log in.",
@@ -1434,6 +1489,7 @@ impl App {
             return;
         }
         self.stopped = false;
+        self.pending_pause = false;
         if let Some(p) = self.player.as_mut() {
             p.play()
         };
@@ -1442,6 +1498,7 @@ impl App {
     }
 
     pub fn pause(&mut self) {
+        self.pending_pause = self.buffering;
         if let Some(p) = self.player.as_mut() {
             p.pause()
         };
@@ -1507,6 +1564,9 @@ impl App {
         if self.restart_if_stopped() {
             return;
         }
+        if self.buffering {
+            self.pending_pause = !self.pending_pause;
+        }
         if let Some(p) = self.player.as_mut() {
             let was_paused = p.is_paused();
             p.toggle_pause();
@@ -1525,7 +1585,12 @@ impl App {
             self.set_status("This is the last track of the queue");
             return;
         }
-        self.next_track();
+        if self.playlist.is_empty() || !self.playlist.skip_next() {
+            self.next_track();
+            return;
+        }
+        self.play_current();
+        self.refresh_needed = true;
     }
 
     pub fn next_track(&mut self) {
@@ -1552,12 +1617,14 @@ impl App {
             return;
         }
         // If track has been playing for more than 3 seconds, restart current track
-        if self.display_elapsed_secs() > 3.0 {
+        // (not when stopped/finished or the length is unknown: elapsed is meaningless).
+        let duration_known = self.player().is_some_and(|p| p.duration_ms() > 0);
+        if !self.stopped && duration_known && self.display_elapsed_secs() > 3.0 {
             self.seek_to_ratio(0.0);
             self.refresh_needed = true;
             return;
         }
-        self.playlist.prev();
+        self.playlist.skip_prev();
         self.play_current();
         self.refresh_needed = true;
     }
@@ -1670,6 +1737,7 @@ impl App {
 
     /// Tick update — called every 250 ms (progress bar + auto-advance).
     pub fn tick(&mut self) {
+        self.poll_cover();
         // Read player state once per tick into locals — avoids calling self.player()
         // 4–6 times with redundant atomic loads and Option unwraps. (Item 4)
         let (is_playing, is_paused) = self
@@ -1711,11 +1779,11 @@ impl App {
             if let Some(next_entry) = self.playlist.peek_next_entry() {
                 match next_entry.id {
                     TrackRef::YouTube(ref next_vid) => {
-                        if self.prefetched_video_id.as_deref() != Some(next_vid.as_str())
-                            && crate::sources::ytdlp::YtDlp::find_cached(next_vid).is_none()
-                        {
+                        if self.prefetched_video_id.as_deref() != Some(next_vid.as_str()) {
                             self.prefetched_video_id = Some(next_vid.clone());
-                            if let Some(ref runtime) = self.source_runtime {
+                            if crate::sources::ytdlp::YtDlp::find_cached(next_vid).is_some() {
+                                // already cached: nothing to download
+                            } else if let Some(ref runtime) = self.source_runtime {
                                 let _ = runtime.send(
                                     crate::sources::SourceRequest::DownloadYouTubeTrack {
                                         video_id: next_vid.clone(),
@@ -1780,7 +1848,7 @@ impl App {
                         if let Some(entry) = self.playlist.current_entry() {
                             let (url, id_suffix) = match &entry.id {
                                 TrackRef::Local(p) => {
-                                    let u = format!("file://{}", p.display());
+                                    let u = file_url(p);
                                     use std::hash::{Hash, Hasher};
                                     let mut hasher =
                                         std::collections::hash_map::DefaultHasher::new();
@@ -2572,5 +2640,98 @@ mod tests {
         assert_eq!(unified_tabs[0].1, "Queue");
         assert_eq!(unified_tabs[1].1, "Track");
         assert_eq!(unified_tabs[2].1, "Help");
+    }
+}
+
+/// `file://` URL for a path, percent-encoding everything but unreserved bytes and '/'.
+fn file_url(path: &std::path::Path) -> String {
+    let mut url = String::from("file://");
+    for &b in path.to_string_lossy().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+#[cfg(test)]
+mod file_url_tests {
+    use super::file_url;
+
+    #[test]
+    fn file_url_encodes_spaces_and_hash() {
+        let url = file_url(std::path::Path::new("/m/a b#c/é.mp3"));
+        assert_eq!(url, "file:///m/a%20b%23c/%C3%A9.mp3");
+    }
+}
+
+/// A cover decoded off the UI thread.
+struct CoverResult {
+    generation: u64,
+    image: Option<image::DynamicImage>,
+    /// File holding the cover, for the MPRIS art URL.
+    art_path: Option<std::path::PathBuf>,
+    /// `art_path` is a temporary PNG written by us (removed on the next track).
+    is_temp: bool,
+}
+
+/// Cache file for a downloaded remote cover.
+fn remote_cover_cache_path(cover_url: &str) -> std::path::PathBuf {
+    let cover_hash = crate::utils::hash::fnv1a_hex(cover_url);
+    directories::ProjectDirs::from("", "", "mixed")
+        .map(|p| p.cache_dir().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("covers")
+        .join(format!("{}.jpg", cover_hash))
+}
+
+/// Read, decode and (once) save the embedded cover of a local track.
+fn load_local_cover(generation: u64, path: &Path, title_key: &str) -> CoverResult {
+    let none = CoverResult {
+        generation,
+        image: None,
+        art_path: None,
+        is_temp: false,
+    };
+    let Some(cover_bytes) = metadata::read_cover_art(path) else {
+        return none;
+    };
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(&cover_bytes)).with_guessed_format() {
+            Ok(reader) => reader,
+            Err(_) => return none,
+        };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let Ok(image) = reader.decode() else {
+        return none;
+    };
+
+    let cache_dir = directories::ProjectDirs::from("", "", "mixed")
+        .map(|p| p.cache_dir().to_path_buf())
+        .unwrap_or_else(|| {
+            let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
+            let dir = std::env::temp_dir().join(format!("mixed-{}", user));
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            dir
+        });
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cover_hash = crate::utils::hash::fnv1a_hex(&format!("{}:{}", path.display(), title_key));
+    let tmp_path = cache_dir.join(format!("mixed_cover_{}.png", cover_hash));
+    let saved = tmp_path.exists() || image.save(&tmp_path).is_ok();
+    CoverResult {
+        generation,
+        image: Some(image),
+        art_path: saved.then_some(tmp_path),
+        is_temp: saved,
     }
 }

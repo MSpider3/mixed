@@ -16,6 +16,9 @@ pub struct SessionState {
     /// Index of the currently playing track.
     #[serde(default)]
     pub current_index: usize,
+    /// Play order (indices into `queue`); absent in old files.
+    #[serde(default)]
+    pub play_order: Vec<usize>,
     /// Playback position in milliseconds.
     #[serde(default)]
     pub position_ms: u64,
@@ -43,6 +46,7 @@ impl Default for SessionState {
             queue: Vec::new(),
             playlist_paths: Vec::new(),
             current_index: 0,
+            play_order: Vec::new(),
             position_ms: 0,
             was_playing: false,
             volume: 80,
