@@ -260,6 +260,13 @@ impl YtDlp {
         path
     }
 
+    /// Playing a cached file makes it the newest, so eviction leaves it for last.
+    pub fn mark_played(path: &std::path::Path) {
+        if let Ok(file) = std::fs::File::options().write(true).open(path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     /// Find an already cached file for the given video ID.
     pub fn find_cached(video_id: &str) -> Option<PathBuf> {
         let dir = Self::cache_dir();
@@ -323,10 +330,7 @@ impl YtDlp {
             return Err(format!("Not a YouTube video id: {}", video_id));
         }
         if let Some(cached) = Self::find_cached(video_id) {
-            // Playing it makes it the newest file, so eviction leaves it for last
-            if let Ok(file) = std::fs::File::options().write(true).open(&cached) {
-                let _ = file.set_modified(std::time::SystemTime::now());
-            }
+            Self::mark_played(&cached);
             return Ok(cached);
         }
 
@@ -472,18 +476,32 @@ impl YtDlp {
                 Some((entry.path(), meta.len(), mtime))
             })
             .collect();
-        for path in eviction_victims(files, (max_mb as u64) * 1024 * 1024) {
+        for path in eviction_victims(
+            files,
+            (max_mb as u64) * 1024 * 1024,
+            std::time::SystemTime::now(),
+        ) {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
 /// Which of `files` (path, size, mtime) to delete to get under `max_bytes`:
-/// oldest first, never the newest file nor a `.part` (a download in progress).
+/// oldest first, never the newest file nor a `.part` still being written.
+/// A `.part` untouched for `LIVE_PART` was left by a download that was cut off.
 fn eviction_victims(
-    mut files: Vec<(PathBuf, u64, std::time::SystemTime)>,
+    files: Vec<(PathBuf, u64, std::time::SystemTime)>,
     max_bytes: u64,
+    now: std::time::SystemTime,
 ) -> Vec<PathBuf> {
+    const LIVE_PART: std::time::Duration = std::time::Duration::from_secs(600);
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter(|(path, _, mtime)| {
+            let is_part = path.extension().is_some_and(|ext| ext == "part");
+            !(is_part && now.duration_since(*mtime).unwrap_or_default() < LIVE_PART)
+        })
+        .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
     files.sort_by_key(|f| f.2);
     files.pop(); // the newest
@@ -491,9 +509,6 @@ fn eviction_victims(
     for (path, size, _) in files {
         if total <= max_bytes {
             break;
-        }
-        if path.extension().is_some_and(|ext| ext == "part") {
-            continue;
         }
         total = total.saturating_sub(size);
         victims.push(path);
@@ -563,21 +578,31 @@ mod tests {
     }
 
     #[test]
-    fn eviction_keeps_the_newest_file_and_partial_downloads() {
+    fn eviction_keeps_the_newest_file_and_live_downloads() {
         use std::time::{Duration, SystemTime};
         let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
         let f = |n: &str, size, t| (PathBuf::from(n), size, at(t));
         let files = vec![
             f("old.m4a", 100, 1),
-            f("other.m4a.part", 100, 2),
+            f("cut-off.m4a.part", 1000, 2),
             f("mid.m4a", 100, 3),
+            f("live.m4a.part", 1000, 1990),
             f("new.m4a", 100, 4),
         ];
+        let now = at(2000);
+        // The live download neither counts nor goes; the cut-off one is old junk
         assert_eq!(
-            eviction_victims(files.clone(), 0),
-            vec![PathBuf::from("old.m4a"), PathBuf::from("mid.m4a")]
+            eviction_victims(files.clone(), 0, now),
+            vec![
+                PathBuf::from("old.m4a"),
+                PathBuf::from("cut-off.m4a.part"),
+                PathBuf::from("mid.m4a")
+            ]
         );
-        assert_eq!(eviction_victims(files, 350), vec![PathBuf::from("old.m4a")]);
+        assert_eq!(
+            eviction_victims(files, 1250, now),
+            vec![PathBuf::from("old.m4a")]
+        );
     }
 
     #[test]

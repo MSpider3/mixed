@@ -91,7 +91,7 @@ pub struct App {
     pub library_loading: bool,
     pub library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryEntry>>>,
     pub local_nav_stack: Vec<(std::path::PathBuf, String, usize)>,
-    pub pending_container_enqueue: Option<(String, bool)>,
+    pub pending_container_enqueue: Option<(SourceTab, String, bool)>,
 
     // -- UI State --
     pub active_panel: ActivePanel,
@@ -781,7 +781,6 @@ impl App {
                 if let Some(view) = self.source_view_mut(source) {
                     view.roots = items.clone();
                     view.flat = items;
-                    view.expanded.clear();
                     view.nav_stack.clear();
                     view.cursor = 0;
                     view.loading = false;
@@ -804,8 +803,10 @@ impl App {
                     view.note_page(&parent_id, has_more);
                     view.loading = false;
                 }
-                if let Some((pending_id, play_now)) = self.pending_container_enqueue.clone() {
-                    if pending_id == parent_id {
+                if let Some((pending_source, pending_id, play_now)) =
+                    self.pending_container_enqueue.clone()
+                {
+                    if pending_source == source && pending_id == parent_id {
                         let tracks: Vec<(TrackRef, TrackMetadata)> = items
                             .into_iter()
                             .filter_map(crate::sources::BrowseItem::queue_entry)
@@ -835,10 +836,6 @@ impl App {
                             view.search_all = items;
                             view.search_results.clear();
                             view.arrange_search();
-                            // Expansions inside the replaced results no longer exist
-                            let flat = &view.flat;
-                            view.expanded
-                                .retain(|id| flat.iter().any(|it| &it.id == id));
                         } else {
                             view.search_all.extend(items);
                             view.arrange_search();
@@ -940,7 +937,13 @@ impl App {
                     view.drop_partial();
                 }
                 // The pending enqueue's remaining pages will not arrive
-                self.pending_container_enqueue = None;
+                if self
+                    .pending_container_enqueue
+                    .as_ref()
+                    .is_some_and(|(pending_source, ..)| *pending_source == source)
+                {
+                    self.pending_container_enqueue = None;
+                }
                 self.set_status(format!("Remote error: {}", error));
                 self.refresh_needed = true;
             }
@@ -1497,6 +1500,7 @@ impl App {
                     self.push_mpris_playback();
 
                     if let Some(cached_path) = crate::sources::ytdlp::YtDlp::find_cached(&vid) {
+                        crate::sources::ytdlp::YtDlp::mark_played(&cached_path);
                         self.load_youtube_audio(crate::audio::player::PlayInput::File(cached_path));
                     } else {
                         self.buffering = true;
@@ -2333,7 +2337,7 @@ impl App {
                     });
                 } else {
                     self.set_status(format!("Loading tracks for {}...", item.title));
-                    self.pending_container_enqueue = Some((item.id.clone(), play_now));
+                    self.pending_container_enqueue = Some((self.source, item.id.clone(), play_now));
                     if let Some(ref rt) = self.source_runtime {
                         let _ = rt.send(crate::sources::SourceRequest::FetchChildren {
                             source: self.source,

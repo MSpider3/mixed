@@ -15,7 +15,8 @@ static LAST_NOTIFICATION_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::A
 
 #[cfg(target_os = "linux")]
 pub fn show_notification(title: &str, artist: &str, album: &str) {
-    let title = escape_markup(title);
+    // The summary is plain text by the spec; only the body is markup
+    let title = title.to_string();
     let artist = escape_markup(artist);
     let album = escape_markup(album);
 

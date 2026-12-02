@@ -1302,7 +1302,6 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
 fn browse_row<'a>(
     item: &'a crate::sources::BrowseItem,
     is_cursor: bool,
-    _expanded: &std::collections::HashSet<String>,
     playlist: &crate::data::playlist::Playlist,
     width: usize,
 ) -> Line<'a> {
@@ -1595,7 +1594,6 @@ fn draw_browse(f: &mut Frame, app: &mut App, area: Rect) {
         display_lines.push(browse_row(
             item,
             start + idx == view.cursor,
-            &view.expanded,
             &app.playlist,
             list_area.width as usize,
         ));
@@ -1903,13 +1901,7 @@ fn draw_remote_search(f: &mut Frame, app: &mut App, area: Rect) {
         },
         |i, app| {
             let item = &view.search_results[i];
-            let line = browse_row(
-                item,
-                i == view.search_cursor,
-                &view.expanded,
-                &app.playlist,
-                width,
-            );
+            let line = browse_row(item, i == view.search_cursor, &app.playlist, width);
             // Owned, so the line outlives this closure's borrow of the view
             Line::from(
                 line.spans

@@ -265,17 +265,22 @@ async fn ask_all(
         }
     }
     answers.sort_by_key(|(i, _)| *i);
-    let (mut found, mut error) = (Vec::new(), None);
+    let (mut found, mut error, mut answered) = (Vec::new(), None, false);
     for (_, answer) in answers {
         match answer {
-            Ok(candidates) => found.extend(candidates),
+            Ok(candidates) => {
+                answered = true;
+                found.extend(candidates);
+            }
             Err(e) => {
                 log::warn!("Lyrics lookup failed: {}", e);
                 error = Some(e);
             }
         }
     }
-    (found, error)
+    // With many services one is nearly always down: only when none could be
+    // asked is "no lyrics" unknown rather than the answer
+    (found, error.filter(|_| !answered))
 }
 
 /// Candidates ranked for the track, with masked words (`f***`) filled from Genius.

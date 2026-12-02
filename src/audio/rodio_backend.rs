@@ -274,6 +274,7 @@ impl RodioBackend {
 
     /// Forget per-track state and release a reader blocked on a partial download.
     fn release_current(&mut self) {
+        self.source_error = SourceError::default();
         if let Some(growing) = self.growing.take() {
             growing.cancel.store(true, Ordering::Release);
         }

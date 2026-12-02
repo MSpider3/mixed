@@ -143,6 +143,7 @@ impl App {
             Ok(path) => log::info!("Saved lyrics from {} to {}", provider, path.display()),
             Err(e) => log::warn!("Could not save lyrics: {}", e),
         }
+        self.lyrics_offset_ms = 0;
         self.show_lyrics(lyrics);
         self.lyrics_source = Some(provider.to_string());
         self.set_status(format!("Lyrics from {}", provider));
