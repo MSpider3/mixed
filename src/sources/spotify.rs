@@ -181,15 +181,32 @@ fn track_item(track: SpotifyTrack, album: Option<&SpotifyAlbumSimple>) -> Browse
     }
 }
 
+/// Sign-in state shared by a client and its clones, so a clone can run a long
+/// request without the client's lock and still refresh the token.
 #[cfg(feature = "spotify")]
-pub struct SpotifyClient {
+#[derive(Default)]
+struct Tokens {
     client_id: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
+    /// When the access token stops working; `None` means unknown.
+    expires_at: Option<std::time::SystemTime>,
+}
+
+/// True when a token that expires at `expires_at` should be replaced at `now`.
+#[cfg(feature = "spotify")]
+fn token_stale(expires_at: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    expires_at.is_none_or(|at| now + TOKEN_REFRESH_MARGIN >= at)
+}
+
+#[cfg(feature = "spotify")]
+#[derive(Clone)]
+pub struct SpotifyClient {
+    tokens: std::sync::Arc<std::sync::Mutex<Tokens>>,
+    /// Held while the token is refreshed, so that concurrent 401s refresh once.
+    refresh_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     user_name: Option<String>,
     is_premium: bool,
-    /// When the access token was last issued; `None` means its age is unknown.
-    token_issued_at: Option<std::time::Instant>,
     last_error: Option<String>,
     http: reqwest::Client,
     /// Radio and Spotify-made playlists, which the Web API refuses (see spotify_catalog).
@@ -202,9 +219,12 @@ pub const SEARCH_PAGE_SIZE: usize = 10;
 #[cfg(feature = "spotify")]
 const SEARCH_PAGE_SIZE_STR: &str = "10";
 
-/// Spotify access tokens live for one hour; refresh comfortably before that.
+/// Spotify access tokens live for one hour; refresh this long before they end.
 #[cfg(feature = "spotify")]
-const TOKEN_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+const TOKEN_REFRESH_MARGIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Lifetime assumed when Spotify does not state one.
+#[cfg(feature = "spotify")]
+const DEFAULT_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// A rate limit longer than this is reported instead of waited out.
 #[cfg(feature = "spotify")]
@@ -258,7 +278,8 @@ fn describe_api_error(status: reqwest::StatusCode, body: &str) -> String {
 
 #[cfg(feature = "spotify")]
 impl SpotifyClient {
-    pub async fn new(
+    /// A client with the saved tokens, not yet checked: see `verify_saved_session`.
+    pub fn new(
         client_id: Option<String>,
         access_token: Option<String>,
         refresh_token: Option<String>,
@@ -268,26 +289,38 @@ impl SpotifyClient {
             .build()
             .unwrap_or_default();
 
-        let mut client = Self {
-            client_id,
-            access_token,
-            refresh_token,
+        Self {
+            tokens: std::sync::Arc::new(std::sync::Mutex::new(Tokens {
+                client_id,
+                access_token,
+                refresh_token,
+                expires_at: None,
+            })),
+            refresh_gate: Default::default(),
             user_name: None,
             is_premium: false,
-            token_issued_at: None,
             last_error: None,
             http,
             catalog: Default::default(),
-        };
+        }
+    }
 
-        if client.access_token.is_some() || client.refresh_token.is_some() {
-            if let Err(e) = client.verify_or_refresh_session().await {
+    /// Check the saved session (refreshing it if need be) when the app starts.
+    pub async fn verify_saved_session(&mut self) {
+        let signed_in = {
+            let tokens = self.tokens();
+            tokens.access_token.is_some() || tokens.refresh_token.is_some()
+        };
+        if signed_in {
+            if let Err(e) = self.verify_or_refresh_session().await {
                 log::warn!("Spotify startup session verification failed: {}", e);
-                client.last_error = Some(e);
+                self.last_error = Some(e);
             }
         }
+    }
 
-        client
+    fn tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Radio and playlist access through librespot, usable without this client's lock.
@@ -296,7 +329,7 @@ impl SpotifyClient {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.access_token.is_some() && self.is_premium
+        self.tokens().access_token.is_some() && self.is_premium
     }
 
     /// True once playback has been signed in as well (the second step of `login`).
@@ -315,22 +348,34 @@ impl SpotifyClient {
     /// GET a Web API URL with the current access token. Short rate limits are waited
     /// out; any other failure is returned with Spotify's explanation.
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
-        let Some(token) = self.access_token.as_deref() else {
+        let Some(mut token) = self.tokens().access_token.clone() else {
             return Err("Spotify access token missing".into());
         };
 
         let mut retries = 0;
+        let mut refreshed = false;
         loop {
             let resp = self
                 .http
                 .get(url)
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(resp);
+            }
+
+            // The token ended early (e.g. the computer was suspended): renew it once
+            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                if self.refresh_tokens(Some(&token)).await.is_ok() {
+                    if let Some(new) = self.tokens().access_token.clone() {
+                        token = new;
+                        continue;
+                    }
+                }
             }
 
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -382,19 +427,29 @@ impl SpotifyClient {
 
     /// Take over newly issued tokens and persist them: an old refresh token may
     /// no longer be valid once a new one exists.
-    fn adopt_token(&mut self, token: super::spotify_oauth::Token) {
-        self.access_token = Some(token.access_token);
-        // A refresh without a new refresh token leaves the current one valid.
-        if token.refresh_token.is_some() {
-            self.refresh_token = token.refresh_token;
-        }
-        self.token_issued_at = Some(std::time::Instant::now());
+    fn adopt_token(&self, token: super::spotify_oauth::Token) {
+        let (client_id, access_token, refresh_token) = {
+            let mut tokens = self.tokens();
+            tokens.access_token = Some(token.access_token);
+            // A refresh without a new refresh token leaves the current one valid.
+            if token.refresh_token.is_some() {
+                tokens.refresh_token = token.refresh_token;
+            }
+            tokens.expires_at = Some(
+                std::time::SystemTime::now() + token.expires_in.unwrap_or(DEFAULT_TOKEN_LIFETIME),
+            );
+            (
+                tokens.client_id.clone(),
+                tokens.access_token.clone(),
+                tokens.refresh_token.clone(),
+            )
+        };
 
         let mut creds = crate::config::credentials::Credentials::load();
-        creds.spotify_client_id = self.client_id.clone();
+        creds.spotify_client_id = client_id;
         let cache = serde_json::json!({
-            "access_token": self.access_token,
-            "refresh_token": self.refresh_token,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
         });
         creds.spotify_token_cache = Some(cache.to_string());
         if let Err(e) = creds.save() {
@@ -403,7 +458,7 @@ impl SpotifyClient {
     }
 
     pub async fn verify_or_refresh_session(&mut self) -> Result<(), String> {
-        if self.access_token.is_some() && self.load_profile().await.is_ok() {
+        if self.tokens().access_token.is_some() && self.load_profile().await.is_ok() {
             return Ok(());
         }
         self.refresh_session().await
@@ -411,27 +466,41 @@ impl SpotifyClient {
 
     /// Exchange the refresh token for a new access token and persist both.
     async fn refresh_session(&mut self) -> Result<(), String> {
-        let (Some(client_id), Some(refresh_tok)) =
-            (self.client_id.clone(), self.refresh_token.clone())
-        else {
+        self.refresh_tokens(None).await?;
+        self.load_profile().await
+    }
+
+    /// Get a new access token. `rejected` is the token a request was refused with:
+    /// if another request has replaced it meanwhile, nothing more is done.
+    async fn refresh_tokens(&self, rejected: Option<&str>) -> Result<(), String> {
+        let _gate = self.refresh_gate.lock().await;
+        let (client_id, refresh_tok) = {
+            let tokens = self.tokens();
+            if rejected.is_some_and(|r| tokens.access_token.as_deref() != Some(r)) {
+                return Ok(());
+            }
+            (tokens.client_id.clone(), tokens.refresh_token.clone())
+        };
+        let (Some(client_id), Some(refresh_tok)) = (client_id, refresh_tok) else {
             return Err("No valid Spotify session".into());
         };
 
         let token = super::spotify_oauth::refresh(&client_id, &refresh_tok).await?;
         self.adopt_token(token);
-        self.load_profile().await
+        Ok(())
     }
 
     /// Refresh the access token when it is old (or of unknown age) so long
     /// sessions do not start failing with HTTP 401 after an hour.
     pub async fn ensure_fresh_token(&mut self) {
-        if self.refresh_token.is_none() || self.client_id.is_none() {
-            return;
-        }
-        let stale = self
-            .token_issued_at
-            .is_none_or(|at| at.elapsed() >= TOKEN_MAX_AGE);
-        if stale {
+        let (can_refresh, expires_at) = {
+            let tokens = self.tokens();
+            (
+                tokens.refresh_token.is_some() && tokens.client_id.is_some(),
+                tokens.expires_at,
+            )
+        };
+        if can_refresh && token_stale(expires_at, std::time::SystemTime::now()) {
             // On failure keep the current token; the request reports its own error.
             if let Err(e) = self.refresh_session().await {
                 log::warn!("{}", e);
@@ -450,6 +519,7 @@ impl SpotifyClient {
     ) -> Result<String, String> {
         let client_id = match input_client_id.trim() {
             "" => self
+                .tokens()
                 .client_id
                 .clone()
                 .unwrap_or_else(|| DEFAULT_SPOTIFY_CLIENT_ID.to_string()),
@@ -461,9 +531,8 @@ impl SpotifyClient {
             return Err("A Spotify Client ID is 32 letters and digits.".into());
         }
 
-        if self.client_id.as_deref() != Some(client_id.as_str())
-            || self.verify_or_refresh_session().await.is_err()
-        {
+        let same_client = self.tokens().client_id.as_deref() == Some(client_id.as_str());
+        if !same_client || self.verify_or_refresh_session().await.is_err() {
             progress("Step 1 of 2: approve library access in your browser...");
             let token = super::spotify_oauth::authorize(
                 &client_id,
@@ -471,7 +540,7 @@ impl SpotifyClient {
                 WEB_API_SCOPES,
             )
             .await?;
-            self.client_id = Some(client_id);
+            self.tokens().client_id = Some(client_id);
             self.adopt_token(token);
             self.load_profile().await?;
         }
@@ -1082,17 +1151,19 @@ impl SpotifyClient {
 }
 
 #[cfg(not(feature = "spotify"))]
+#[derive(Clone)]
 pub struct SpotifyClient;
 
 #[cfg(not(feature = "spotify"))]
 impl SpotifyClient {
-    pub async fn new(
+    pub fn new(
         _client_id: Option<String>,
         _access_token: Option<String>,
         _refresh_token: Option<String>,
     ) -> Self {
         Self
     }
+    pub async fn verify_saved_session(&mut self) {}
     pub fn is_authenticated(&self) -> bool {
         false
     }
@@ -1220,17 +1291,13 @@ mod tests {
     #[test]
     #[cfg(feature = "spotify")]
     fn test_library_roots_structure() {
-        let client = SpotifyClient {
-            client_id: Some("id".into()),
-            access_token: Some("token".into()),
-            refresh_token: Some("refresh".into()),
-            user_name: Some("Test User".into()),
-            is_premium: true,
-            token_issued_at: None,
-            last_error: None,
-            http: reqwest::Client::new(),
-            catalog: Default::default(),
-        };
+        let mut client = SpotifyClient::new(
+            Some("id".into()),
+            Some("token".into()),
+            Some("refresh".into()),
+        );
+        client.user_name = Some("Test User".into());
+        client.is_premium = true;
         let roots = client.library_roots();
         let root_ids: Vec<_> = roots.iter().map(|r| r.id.as_str()).collect();
         assert!(root_ids.contains(&"spotify:made_for_you"));
@@ -1239,5 +1306,17 @@ mod tests {
         assert!(root_ids.contains(&"spotify:top_tracks"));
         assert!(root_ids.contains(&"spotify:library_playlists"));
         assert!(root_ids.contains(&"spotify:library_albums"));
+    }
+
+    #[test]
+    #[cfg(feature = "spotify")]
+    fn tokens_are_renewed_shortly_before_they_end() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        assert!(token_stale(None, now));
+        assert!(!token_stale(Some(now + Duration::from_secs(1800)), now));
+        assert!(token_stale(Some(now + Duration::from_secs(60)), now));
+        // Wall clock time, so a suspend that outlasts the token is noticed
+        assert!(token_stale(Some(now - Duration::from_secs(1)), now));
     }
 }

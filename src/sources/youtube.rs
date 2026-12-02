@@ -56,8 +56,30 @@ use ytmapi_rs::common::{AlbumID, MoodCategoryParams, PlaylistID, Thumbnail, Vide
 use ytmapi_rs::parse::WatchPlaylistTrack;
 #[cfg(feature = "youtube")]
 use ytmapi_rs::query::{
-    GetLibraryAlbumsQuery, GetLibrarySongsQuery, GetMoodPlaylistsQuery, GetWatchPlaylistQuery,
+    GetLibraryAlbumsQuery, GetLibraryPlaylistsQuery, GetLibrarySongsQuery, GetMoodPlaylistsQuery,
+    GetPlaylistTracksQuery, GetWatchPlaylistQuery,
 };
+
+/// Most items read from one library list or playlist.
+#[cfg(feature = "youtube")]
+const MAX_LIST_ITEMS: usize = 5000;
+
+/// All pages of a paged ytmapi-rs result (up to `MAX_LIST_ITEMS` items).
+#[cfg(feature = "youtube")]
+async fn collect_pages<T>(
+    pages: impl futures_util::Stream<Item = Result<Vec<T>, ytmapi_rs::Error>>,
+) -> Result<Vec<T>, ytmapi_rs::Error> {
+    use futures_util::StreamExt;
+    let mut pages = std::pin::pin!(pages);
+    let mut items = Vec::new();
+    while let Some(page) = pages.next().await {
+        items.extend(page?);
+        if items.len() >= MAX_LIST_ITEMS {
+            break;
+        }
+    }
+    Ok(items)
+}
 
 /// YouTube Music's "My Supermix": a mix made from the signed-in account's listening.
 #[cfg(feature = "youtube")]
@@ -203,6 +225,7 @@ pub enum YouTubeClientInner {
 fn ytmusic_builder() -> ytmapi_rs::YtMusicBuilder<ytmapi_rs::builder::NoToken> {
     let http = reqwest_ytmapi::Client::builder()
         .http1_only()
+        .timeout(std::time::Duration::from_secs(20))
         .build()
         .expect("Expected Client build to succeed");
     ytmapi_rs::YtMusicBuilder::new_with_client(ytmapi_rs::Client::new_from_reqwest_client(http))
@@ -246,6 +269,19 @@ pub struct YouTubeClient {
 
 #[cfg(feature = "youtube")]
 impl YouTubeClient {
+    /// A client that is not signed in to anything yet: see `start`.
+    pub fn blank() -> Self {
+        Self {
+            inner: None,
+            expired: false,
+        }
+    }
+
+    /// Connect, with the saved cookie if there is one.
+    pub async fn start(&mut self, cookie: Option<&str>) {
+        *self = Self::new(cookie).await;
+    }
+
     pub async fn new(cookie: Option<&str>) -> Self {
         let mut expired = false;
         if let Some(cookie) = cookie {
@@ -545,7 +581,7 @@ impl YouTubeClient {
             let YouTubeClientInner::Authenticated(ref c) = inner else {
                 return Err("Authentication required for Liked Songs".to_string());
             };
-            let songs = match c.get_library_songs().await {
+            let songs = match collect_pages(c.stream(&GetLibrarySongsQuery::default())).await {
                 Ok(songs) => songs,
                 Err(e) => {
                     let page = c.raw_json_query(GetLibrarySongsQuery::default()).await;
@@ -578,7 +614,9 @@ impl YouTubeClient {
             let YouTubeClientInner::Authenticated(ref c) = inner else {
                 return Err("Authentication required for Library Playlists".to_string());
             };
-            let playlists = c.get_library_playlists().await.map_err(|e| e.to_string())?;
+            let playlists = collect_pages(c.stream(&GetLibraryPlaylistsQuery))
+                .await
+                .map_err(|e| e.to_string())?;
             return Ok(playlists
                 .into_iter()
                 .map(|pl| {
@@ -603,7 +641,7 @@ impl YouTubeClient {
             let YouTubeClientInner::Authenticated(ref c) = inner else {
                 return Err("Authentication required for Library Albums".to_string());
             };
-            let albums = match c.get_library_albums().await {
+            let albums = match collect_pages(c.stream(&GetLibraryAlbumsQuery::default())).await {
                 Ok(albums) => albums,
                 Err(e) => {
                     let page = c.raw_json_query(GetLibraryAlbumsQuery::default()).await;
@@ -637,10 +675,8 @@ impl YouTubeClient {
             } else {
                 format!("VL{}", pid)
             };
-            let tracks = match with_client!(inner, c => c
-                .get_playlist_tracks(PlaylistID::from_raw(browse_id.as_str()))
-                .await)
-            {
+            let query = GetPlaylistTracksQuery::new(PlaylistID::from_raw(browse_id.as_str()));
+            let tracks = match with_client!(inner, c => collect_pages(c.stream(&query)).await) {
                 Ok(tracks) => tracks,
                 // Some of YouTube Music's own playlists have a page ytmapi-rs cannot
                 // read; played as a mix they list their tracks
@@ -745,6 +781,10 @@ pub struct YouTubeClient;
 
 #[cfg(not(feature = "youtube"))]
 impl YouTubeClient {
+    pub fn blank() -> Self {
+        Self
+    }
+    pub async fn start(&mut self, _cookie: Option<&str>) {}
     pub async fn new(_cookie: Option<&str>) -> Self {
         Self
     }

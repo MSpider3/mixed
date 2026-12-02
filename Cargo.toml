@@ -59,6 +59,8 @@ rayon = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "fs", "io-util", "macros", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 ytmapi-rs = { version = "0.3", features = ["reqwest"], optional = true }
+# Reads ytmapi-rs's paged results (already in the dependency tree through it)
+futures-util = { version = "0.3", default-features = false, optional = true }
 # The HTTP client ytmapi-rs uses, named so mixed can give it an HTTP/1.1-only one
 reqwest-ytmapi = { package = "reqwest", version = "0.13", default-features = false, optional = true }
 librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
@@ -73,7 +75,7 @@ log = "0.4.34"
 [features]
 default = ["spotify", "youtube"]
 spotify = ["dep:reqwest", "dep:librespot-core", "dep:librespot-playback", "dep:oauth2", "dep:open", "dep:librespot-metadata", "dep:rustls"]
-youtube = ["dep:reqwest", "dep:ytmapi-rs", "dep:reqwest-ytmapi"]
+youtube = ["dep:reqwest", "dep:ytmapi-rs", "dep:reqwest-ytmapi", "dep:futures-util"]
 
 [[example]]
 name = "spike_spotify"

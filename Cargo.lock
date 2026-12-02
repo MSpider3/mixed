@@ -2406,6 +2406,7 @@ dependencies = [
  "ctrlc",
  "directories",
  "enumflags2",
+ "futures-util",
  "fuzzy-matcher",
  "image",
  "libc",

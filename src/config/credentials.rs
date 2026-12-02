@@ -86,7 +86,11 @@ impl Credentials {
             Ok(creds) => creds,
             Err(e) => {
                 log::error!("{}", e);
-                eprintln!("[mixed] Warning: {}", e);
+                // Keep what is there: the next save would replace it
+                let path = credentials_path();
+                if path.exists() {
+                    let _ = fs::copy(&path, path.with_extension("json.bad"));
+                }
                 Self::default()
             }
         }
