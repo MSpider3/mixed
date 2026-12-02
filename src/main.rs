@@ -218,6 +218,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Frame clock for word-synced lyrics, whose fill must look smooth
     let frame_rx = crossbeam_channel::tick(Duration::from_millis(40));
+    // Listened to only while lyrics animate, so an idle player is not woken 25 times a second
+    let no_frames = crossbeam_channel::never::<Instant>();
 
     let mut resize_pending = false;
     let mut last_resize_time = Instant::now();
@@ -390,10 +392,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.refresh_needed = true;
                 }
             }
-            recv(frame_rx) -> _ => {
-                if app.lyrics_animating() {
-                    app.refresh_needed = true;
-                }
+            recv(if app.lyrics_animating() { &frame_rx } else { &no_frames }) -> _ => {
+                app.refresh_needed = true;
             }
             // Visualizer wake-up: the FFT thread fires this after each spectrum frame
             // (~34 ms). When music is playing this gives the UI ~30 fps for smooth bars;
