@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -12,8 +13,28 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use symphonia::default::get_probe;
+
+/// Where a source reports that it stopped on an error rather than at the end of the track.
+pub type SourceError = Arc<Mutex<Option<String>>>;
+
+/// Frames between where a seek was asked to land and where the format reader put us.
+fn frames_to_discard(
+    required_ts: u64,
+    actual_ts: u64,
+    time_base: Option<TimeBase>,
+    sample_rate: u32,
+) -> u64 {
+    let delta = required_ts.saturating_sub(actual_ts);
+    match time_base {
+        Some(tb) => {
+            let t = tb.calc_time(delta);
+            ((t.seconds as f64 + t.frac) * f64::from(sample_rate)).round() as u64
+        }
+        None => delta,
+    }
+}
 
 /// Custom MediaSource wrapper that preserves the stream's exact byte length
 /// so Symphonia container probes (like ISO MP4/M4A, FLAC, WAV) never fail with Unseekable.
@@ -61,9 +82,24 @@ pub struct SymphoniaSource {
     current_spec: Option<SignalSpec>,
     sample_buf: Vec<f32>,
     sample_idx: usize,
+    time_base: Option<TimeBase>,
+    /// Samples still to drop after a seek that landed before the target.
+    skip_samples: usize,
+    error: SourceError,
 }
 
 impl SymphoniaSource {
+    /// The slot this source writes to when it stops on an error.
+    pub fn error_slot(&self) -> SourceError {
+        self.error.clone()
+    }
+
+    fn fail(&self, message: String) {
+        if let Ok(mut slot) = self.error.lock() {
+            slot.get_or_insert(message);
+        }
+    }
+
     /// Opens an audio file at `path`, automatically detecting its format with
     /// extension hints, and preparing the decoder.
     pub fn open_file(path: &str) -> Result<Self, String> {
@@ -183,6 +219,9 @@ impl SymphoniaSource {
             current_spec: None,
             sample_buf: Vec::new(),
             sample_idx: 0,
+            time_base,
+            skip_samples: 0,
+            error: SourceError::default(),
         };
 
         // Pre-decode the first audio packet so that sample_rate and channels
@@ -225,21 +264,31 @@ impl SymphoniaSource {
                                 conv.copy_interleaved_ref(decoded);
                                 self.sample_buf.clear();
                                 self.sample_buf.extend_from_slice(conv.samples());
-                                self.sample_idx = 0;
-                                return !self.sample_buf.is_empty();
+                                self.sample_idx = self.skip_samples.min(self.sample_buf.len());
+                                self.skip_samples -= self.sample_idx;
+                                if self.sample_idx == self.sample_buf.len() {
+                                    // The whole packet lies before the seek target
+                                    continue;
+                                }
+                                return true;
                             }
                         }
                         Err(Error::DecodeError(_)) => {
                             // Non-fatal frame decode error: skip to next packet
                             continue;
                         }
-                        Err(_) => {
+                        Err(e) => {
                             // Fatal decoder error
+                            self.fail(format!("Decoding failed: {e}"));
                             return false;
                         }
                     }
                 }
                 Err(Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return false;
+                }
+                Err(Error::IoError(e)) => {
+                    self.fail(format!("Reading the audio failed: {e}"));
                     return false;
                 }
                 Err(_) => {
@@ -303,15 +352,39 @@ impl Source for SymphoniaSource {
         };
 
         match self.format.seek(SeekMode::Accurate, seek_to) {
-            Ok(_) => {
+            Ok(seeked) => {
                 self.decoder.reset();
                 self.sample_buf.clear();
                 self.sample_idx = 0;
+                // Accurate seeks can land on an earlier packet: drop the lead-in
+                let frames = frames_to_discard(
+                    seeked.required_ts,
+                    seeked.actual_ts,
+                    self.time_base,
+                    self.sample_rate,
+                );
+                self.skip_samples = frames as usize * usize::from(self.channels);
                 Ok(())
             }
             Err(_) => Err(SeekError::NotSupported {
                 underlying_source: "symphonia",
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_lead_in_is_converted_to_frames() {
+        let tb = Some(TimeBase::new(1, 44100));
+        assert_eq!(frames_to_discard(44100, 43000, tb, 44100), 1100);
+        // A reader that landed at or after the target discards nothing
+        assert_eq!(frames_to_discard(100, 200, tb, 44100), 0);
+        // Time base in milliseconds, 48 kHz audio
+        let ms = Some(TimeBase::new(1, 1000));
+        assert_eq!(frames_to_discard(2000, 1000, ms, 48000), 48000);
     }
 }

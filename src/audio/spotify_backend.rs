@@ -689,6 +689,8 @@ impl SpotifyBackend {
         {
             if let Ok(w) = self.writer_holder.lock() {
                 w.flush();
+                // Seeking back from the last seconds must not leave the old end mark
+                w.set_ended(false);
             }
             if let Some(ref player) = self.player {
                 player.seek(position_ms);

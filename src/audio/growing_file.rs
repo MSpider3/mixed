@@ -93,8 +93,14 @@ impl Read for GrowingFile {
             if n > 0 || buf.is_empty() {
                 return Ok(n);
             }
-            if done || waited >= STALL_TIMEOUT {
+            if done {
                 return Ok(0);
+            }
+            if waited >= STALL_TIMEOUT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the download stalled",
+                ));
             }
             std::thread::sleep(POLL_INTERVAL);
             waited += POLL_INTERVAL;

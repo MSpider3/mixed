@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 use crate::audio::growing_file::DownloadProgress;
-use crate::audio::symphonia_source::SymphoniaSource;
+use crate::audio::symphonia_source::{SourceError, SymphoniaSource};
 use crate::audio::viz_source::{SharedSampleBuffer, VisualizerSource};
 
 /// `current_path` marker for a live PCM stream (no file behind it).
@@ -32,6 +32,12 @@ struct Streaming {
     cancel: Arc<AtomicBool>,
 }
 
+/// Samples to discard to move `ms` forward: a whole number of frames, so the
+/// channels stay aligned (a stray sample swaps left and right).
+fn skip_samples(ms: u64, sample_rate: u32, channels: u16) -> u64 {
+    ms * u64::from(sample_rate) / 1000 * u64::from(channels)
+}
+
 pub struct RodioBackend {
     sink: Sink,
     _stream: OutputStream,
@@ -51,6 +57,8 @@ pub struct RodioBackend {
     growing: Option<Growing>,
     #[cfg(feature = "youtube")]
     streaming: Option<Streaming>,
+    /// Set by the decoder when it stops on an error instead of the end of the track.
+    source_error: SourceError,
 }
 
 impl RodioBackend {
@@ -95,6 +103,7 @@ impl RodioBackend {
             growing: None,
             #[cfg(feature = "youtube")]
             streaming: None,
+            source_error: SourceError::default(),
         })
     }
 
@@ -174,6 +183,7 @@ impl RodioBackend {
         let ch = source.channels();
         self.current_sample_rate = sr;
         self.current_channels = ch;
+        self.source_error = source.error_slot();
         self.total_duration = source.total_duration().or(fallback_duration);
 
         if let Ok(mut buf) = self.sample_buffer.lock() {
@@ -380,10 +390,11 @@ impl RodioBackend {
         let ch = source.channels();
         self.current_sample_rate = sr;
         self.current_channels = ch;
+        self.source_error = source.error_slot();
         let samples_to_skip = if seeked {
             0
         } else {
-            (pos_ms as f64 / 1000.0 * sr as f64 * ch as f64) as u64
+            skip_samples(pos_ms, sr, ch)
         };
 
         self.skip_request.store(0, Ordering::Release);
@@ -462,8 +473,7 @@ impl RodioBackend {
                     let diff_ms = pos_ms - current_ms;
                     let channels = self.current_channels;
                     let sample_rate = self.current_sample_rate;
-                    let samples_to_skip =
-                        (diff_ms as f64 / 1000.0 * sample_rate as f64 * channels as f64) as u64;
+                    let samples_to_skip = skip_samples(diff_ms, sample_rate, channels);
 
                     self.skip_request
                         .fetch_add(samples_to_skip, Ordering::Release);
@@ -518,6 +528,11 @@ impl RodioBackend {
     pub fn is_finished(&mut self) -> bool {
         self.sink.empty()
     }
+
+    /// Why the decoder ended the track early, if it did (cleared when read).
+    pub fn take_source_error(&mut self) -> Option<String> {
+        self.source_error.lock().ok()?.take()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -541,4 +556,17 @@ where
     F: FnOnce() -> R,
 {
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_is_a_whole_number_of_frames() {
+        // 1 ms at 44.1 kHz is 44.1 frames: 44 frames, never an odd stereo sample count
+        assert_eq!(skip_samples(1, 44100, 2), 88);
+        assert_eq!(skip_samples(1000, 48000, 2), 96000);
+        assert_eq!(skip_samples(1000, 44100, 6) % 6, 0);
+    }
 }
