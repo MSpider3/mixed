@@ -755,6 +755,7 @@ impl App {
                     } else {
                         view.append_page(&parent_id, items.clone());
                     }
+                    view.note_page(&parent_id, has_more);
                     view.loading = false;
                 }
                 if let Some((pending_id, play_now)) = self.pending_container_enqueue.clone() {
@@ -890,6 +891,7 @@ impl App {
                 if let Some(view) = self.source_view_mut(source) {
                     view.loading = false;
                     view.error = Some(error.clone());
+                    view.drop_partial();
                 }
                 // The pending enqueue's remaining pages will not arrive
                 self.pending_container_enqueue = None;
