@@ -2400,6 +2400,7 @@ dependencies = [
 name = "mixed"
 version = "1.8.1"
 dependencies = [
+ "base64 0.22.1",
  "crossbeam-channel",
  "crossbeam-queue",
  "crossterm",
@@ -2414,6 +2415,7 @@ dependencies = [
  "librespot-playback",
  "lofty",
  "log",
+ "miniz_oxide",
  "oauth2",
  "open",
  "ratatui",

@@ -136,6 +136,8 @@ pub fn parse_lyrics_text(content: &str) -> Option<Lyrics> {
 
 /// Parse LRC file content into structured lyrics data with full word-by-word timestamp support.
 pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
+    let content = content.trim_start_matches('\u{feff}');
+    let offset_secs = lrc_offset_secs(content);
     let mut lines: Vec<LrcLine> = Vec::new();
     let mut word_timestamps: Vec<Vec<WordTimestamp>> = Vec::new();
 
@@ -180,10 +182,7 @@ pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
         let default_time = timestamps[0];
         let (clean_text, words) = parse_line_tokens(rem, default_time);
 
-        if clean_text.is_empty() && words.is_empty() {
-            continue;
-        }
-
+        // An empty timed line is kept: the view shows it as a gap
         for ts in timestamps {
             if lines.len() >= MAX_TOTAL_LYRIC_LINES {
                 break;
@@ -204,13 +203,37 @@ pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
     let mut combined: Vec<_> = lines.into_iter().zip(word_timestamps).collect();
     combined.sort_by(|a, b| a.0.time_secs.total_cmp(&b.0.time_secs));
 
-    let (sorted_lines, sorted_words): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    let (mut sorted_lines, mut sorted_words): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    if offset_secs != 0.0 {
+        let shift = |t: f64| (t - offset_secs).max(0.0);
+        for line in &mut sorted_lines {
+            line.time_secs = shift(line.time_secs);
+        }
+        for word in sorted_words.iter_mut().flatten() {
+            word.time_secs = shift(word.time_secs);
+        }
+    }
 
     Some(LyricsData {
         is_timed: true,
         lines: sorted_lines,
         word_timestamps: sorted_words,
     })
+}
+
+/// The `[offset:+/-ms]` tag of LRC text in seconds. A positive offset shows the
+/// lyrics earlier, so line times are reduced by it.
+fn lrc_offset_secs(content: &str) -> f64 {
+    content
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let head = l.get(..8)?;
+            head.eq_ignore_ascii_case("[offset:")
+                .then(|| l[8..].split(']').next()?.trim().parse::<f64>().ok())?
+        })
+        .next()
+        .map_or(0.0, |ms| ms / 1000.0)
 }
 
 /// Tokenizes a line body to extract word-level timestamps and strip raw timestamp tags.
@@ -325,6 +348,18 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_offset_bom_and_empty_timed_lines() {
+        let lrc = "\u{feff}[offset:+500]\n[00:01.00]one\n[00:02.00]\n[00:03.00]<00:03.00>two\n";
+        let data = parse_lrc_content(lrc).unwrap();
+        let times: Vec<_> = data.lines.iter().map(|l| l.time_secs).collect();
+        assert_eq!(times, vec![0.5, 1.5, 2.5]);
+        assert_eq!(data.lines[1].text, "");
+        assert_eq!(data.word_timestamps[2][0].time_secs, 2.5);
+        let late = parse_lrc_content("[offset:-1000]\n[00:01.00]x").unwrap();
+        assert_eq!(late.lines[0].time_secs, 2.0);
+    }
 
     #[test]
     fn test_parse_enhanced_lrc_standard() {

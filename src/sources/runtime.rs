@@ -512,7 +512,14 @@ async fn handle_request(
         SourceRequest::FetchLyrics { track, query } => {
             #[cfg(any(feature = "spotify", feature = "youtube"))]
             let result = match lyrics_http() {
-                Ok(http) => crate::sources::lyrics::find(&http, &query).await,
+                Ok(http) => {
+                    crate::sources::lyrics::find(
+                        &http,
+                        &query,
+                        youtube_lyrics(&yt_client, &track, &query),
+                    )
+                    .await
+                }
                 Err(e) => Err(e),
             };
             #[cfg(not(any(feature = "spotify", feature = "youtube")))]
@@ -525,7 +532,10 @@ async fn handle_request(
         SourceRequest::SearchLyrics { track, query, text } => {
             #[cfg(any(feature = "spotify", feature = "youtube"))]
             let result = match lyrics_http() {
-                Ok(http) => crate::sources::lyrics::search(&http, &query, text.as_deref()).await,
+                Ok(http) => {
+                    let extra = youtube_lyrics(&yt_client, &track, &query);
+                    crate::sources::lyrics::search(&http, &query, text.as_deref(), extra).await
+                }
                 Err(e) => Err(e),
             };
             #[cfg(not(any(feature = "spotify", feature = "youtube")))]
@@ -611,6 +621,24 @@ async fn handle_request(
 const NO_ONLINE_LYRICS: &str = "This build has no online lyrics";
 
 #[cfg(any(feature = "spotify", feature = "youtube"))]
+/// YouTube Music's lyrics of the track, if it is a YouTube one: a lookup the
+/// lyrics services are asked beside.
+#[cfg(any(feature = "spotify", feature = "youtube"))]
+fn youtube_lyrics(
+    yt_client: &Arc<tokio::sync::Mutex<crate::sources::youtube::YouTubeClient>>,
+    track: &crate::data::track::TrackRef,
+    query: &crate::sources::LyricsQuery,
+) -> Option<crate::sources::lyrics::Lookup> {
+    let crate::data::track::TrackRef::YouTube(video_id) = track else {
+        return None;
+    };
+    let (yt_client, video_id, query) = (yt_client.clone(), video_id.clone(), query.clone());
+    Some(Box::pin(async move {
+        let found = yt_client.lock().await.lyrics(&video_id).await?;
+        Ok(found.and_then(|text| crate::sources::lyrics::youtube_candidate(&text, &query)))
+    }))
+}
+
 fn lyrics_http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))

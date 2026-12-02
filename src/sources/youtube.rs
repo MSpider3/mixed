@@ -410,6 +410,23 @@ impl YouTubeClient {
         Ok(tracks.into_iter().map(watch_track_item).collect())
     }
 
+    /// YouTube Music's plain-text lyrics of a song; `None` if it has none.
+    pub async fn lyrics(&self, video_id: &str) -> Result<Option<String>, String> {
+        let Some(ref inner) = self.inner else {
+            return Err("YouTube Music client not initialized".to_string());
+        };
+        // A song without lyrics has no lyrics page, which the library reports as an error
+        let id = with_client!(inner, c => c.get_lyrics_id(VideoID::from_raw(video_id)).await);
+        let Ok(id) = id else {
+            return Ok(None);
+        };
+        let lyrics = with_client!(inner, c => c.get_lyrics(id).await);
+        Ok(lyrics
+            .ok()
+            .map(|l| l.lyrics)
+            .filter(|l| !l.trim().is_empty()))
+    }
+
     pub fn library_roots(&self) -> Vec<BrowseItem> {
         if self.is_authenticated() {
             vec![
@@ -767,6 +784,9 @@ impl YouTubeClient {
         Err("YouTube feature not enabled in build".to_string())
     }
     pub async fn radio(&self, _video_id: &str) -> Result<Vec<BrowseItem>, String> {
+        Err("YouTube feature not enabled in build".to_string())
+    }
+    pub async fn lyrics(&self, _video_id: &str) -> Result<Option<String>, String> {
         Err("YouTube feature not enabled in build".to_string())
     }
 }
