@@ -17,7 +17,7 @@ path = "src/main.rs"
 # TUI
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
-ratatui-image = { version = "4", features = ["crossterm"] }
+ratatui-image = { version = "4", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
 
 # Audio decoding & playback (Symphonia, Rodio, RustFFT)
