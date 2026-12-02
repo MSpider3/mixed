@@ -160,9 +160,55 @@ impl AudioBackend {
         self.0.is_finished()
     }
 
+    pub fn take_source_error(&mut self) -> Option<String> {
+        self.0.take_source_error()
+    }
+
     pub fn current_sample_rate(&self) -> u32 {
         self.0.current_sample_rate
     }
+}
+
+/// Drop what a later `Load` makes pointless: earlier Loads and the playback
+/// commands before it (a stale Load can take seconds to connect). Volume and
+/// Spotify requests are kept.
+fn coalesce(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
+    let Some(last_load) = cmds
+        .iter()
+        .rposition(|c| matches!(c, PlayerCmd::Load { .. }))
+    else {
+        return cmds;
+    };
+    cmds.into_iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            *i >= last_load
+                || matches!(
+                    c,
+                    PlayerCmd::SetVolume(_)
+                        | PlayerCmd::PreloadSpotify(_)
+                        | PlayerCmd::FetchSpotifyLyrics(_)
+                )
+        })
+        .map(|(_, c)| c)
+        .collect()
+}
+
+/// The next command to run: queued ones first, else wait up to 50 ms. Everything
+/// waiting in the channel is coalesced before it is run.
+fn next_cmd(
+    rx: &Receiver<PlayerCmd>,
+    pending: &mut std::collections::VecDeque<PlayerCmd>,
+) -> Result<PlayerCmd, crossbeam_channel::RecvTimeoutError> {
+    if pending.is_empty() {
+        let first = rx.recv_timeout(std::time::Duration::from_millis(50))?;
+        let mut all = vec![first];
+        all.extend(rx.try_iter());
+        pending.extend(coalesce(all));
+    }
+    pending
+        .pop_front()
+        .ok_or(crossbeam_channel::RecvTimeoutError::Timeout)
 }
 
 /// Thread-isolated audio player wrapping AudioBackend.
@@ -200,17 +246,21 @@ impl Player {
         let is_paused_clone = is_paused.clone();
         let is_playing_clone = is_playing.clone();
         let is_finished_clone = is_finished.clone();
-        let volume_clone = volume.clone();
         let elapsed_ms_clone = elapsed_ms.clone();
         let total_duration_ms_clone = total_duration_ms.clone();
         let current_sample_rate_clone = current_sample_rate.clone();
         let sample_buffer_clone = sample_buffer.clone();
 
+        let (ready_tx, ready_rx) = bounded::<bool>(1);
         std::thread::spawn(move || {
             let mut backend = match AudioBackend::new(sample_buffer_clone) {
                 Some(b) => b,
-                None => return,
+                None => {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
             };
+            let _ = ready_tx.send(true);
 
             // Sync initial volume
             backend.set_volume(80);
@@ -224,9 +274,10 @@ impl Player {
             // i.e. once its audio really starts; until then it can still fail.
             let mut spotify_start_pending = false;
 
+            let mut pending = std::collections::VecDeque::new();
             loop {
                 // Poll commands; recv_timeout keeps real-time constraints
-                match cmd_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                match next_cmd(&cmd_rx, &mut pending) {
                     Ok(PlayerCmd::Load {
                         input,
                         start_pos_ms,
@@ -423,19 +474,25 @@ impl Player {
                     if total > 0 {
                         elapsed_ms_clone.store(total, Ordering::Relaxed);
                     }
-                    let _ = event_tx.send(PlayerEvent::Finished {
-                        generation: current_generation,
-                    });
-                }
-
-                // Update volume atomic to match backend volume
-                if let Some(vol) = backend.get_volume() {
-                    volume_clone.store(vol, Ordering::Relaxed);
+                    let _ = match backend.take_source_error() {
+                        Some(error) => event_tx.send(PlayerEvent::Failed {
+                            generation: current_generation,
+                            error,
+                        }),
+                        None => event_tx.send(PlayerEvent::Finished {
+                            generation: current_generation,
+                        }),
+                    };
                 }
 
                 current_sample_rate_clone.store(backend.current_sample_rate(), Ordering::Relaxed);
             }
         });
+
+        // No output device: the thread has already ended, so report it here
+        if !ready_rx.recv().unwrap_or(false) {
+            return None;
+        }
 
         Some(Self {
             cmd_tx,
@@ -482,9 +539,9 @@ impl Player {
         self.is_finished.store(false, Ordering::Release);
         let pos = start_pos_ms.unwrap_or(0);
         self.elapsed_ms.store(pos, Ordering::Release);
-        if let Some(dur) = duration_ms {
-            self.total_duration_ms.store(dur, Ordering::Release);
-        }
+        // Reset, so the previous track's length never shows for this one
+        self.total_duration_ms
+            .store(duration_ms.unwrap_or(0), Ordering::Release);
         let _ = self.cmd_tx.send(PlayerCmd::Load {
             input: input.into(),
             start_pos_ms,
@@ -603,5 +660,40 @@ impl Player {
     /// Works once a Spotify track has been loaded, which connects the session.
     pub fn fetch_spotify_lyrics(&self, uri: String) {
         let _ = self.cmd_tx.send(PlayerCmd::FetchSpotifyLyrics(uri));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(generation: u64) -> PlayerCmd {
+        PlayerCmd::Load {
+            input: PlayInput::File(PathBuf::from("x")),
+            start_pos_ms: None,
+            duration_ms: None,
+            generation,
+        }
+    }
+
+    #[test]
+    fn only_the_newest_load_runs_with_the_commands_after_it() {
+        let out = coalesce(vec![
+            load(1),
+            PlayerCmd::Pause,
+            PlayerCmd::SetVolume(30),
+            load(2),
+            PlayerCmd::Seek(5),
+        ]);
+        assert!(matches!(out[0], PlayerCmd::SetVolume(30)));
+        assert!(matches!(out[1], PlayerCmd::Load { generation: 2, .. }));
+        assert!(matches!(out[2], PlayerCmd::Seek(5)));
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn commands_without_a_load_are_untouched() {
+        let out = coalesce(vec![PlayerCmd::Pause, PlayerCmd::Play]);
+        assert_eq!(out.len(), 2);
     }
 }
