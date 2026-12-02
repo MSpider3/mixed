@@ -660,7 +660,6 @@ async fn handle_request(
 #[cfg(not(any(feature = "spotify", feature = "youtube")))]
 const NO_ONLINE_LYRICS: &str = "This build has no online lyrics";
 
-#[cfg(any(feature = "spotify", feature = "youtube"))]
 /// YouTube Music's lyrics of the track, if it is a YouTube one: a lookup the
 /// lyrics services are asked beside.
 #[cfg(any(feature = "spotify", feature = "youtube"))]
@@ -679,6 +678,7 @@ fn youtube_lyrics(
     }))
 }
 
+#[cfg(any(feature = "spotify", feature = "youtube"))]
 fn lyrics_http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))

@@ -52,8 +52,9 @@ ctrlc = { version = "3", features = ["termination"] }
 # Fuzzy search
 fuzzy-matcher = "0.3"
 regex = "1"
-base64 = "0.22"
-miniz_oxide = "0.8"
+# KuGou's lyrics files (online lyrics only)
+base64 = { version = "0.22", optional = true }
+miniz_oxide = { version = "0.8", optional = true }
 
 # Parallel iterators for library scanning
 rayon = "1"
@@ -76,8 +77,8 @@ log = "0.4.34"
 
 [features]
 default = ["spotify", "youtube"]
-spotify = ["dep:reqwest", "dep:librespot-core", "dep:librespot-playback", "dep:oauth2", "dep:open", "dep:librespot-metadata", "dep:rustls"]
-youtube = ["dep:reqwest", "dep:ytmapi-rs", "dep:reqwest-ytmapi", "dep:futures-util"]
+spotify = ["dep:reqwest", "dep:base64", "dep:miniz_oxide", "dep:librespot-core", "dep:librespot-playback", "dep:oauth2", "dep:open", "dep:librespot-metadata", "dep:rustls"]
+youtube = ["dep:reqwest", "dep:base64", "dep:miniz_oxide", "dep:ytmapi-rs", "dep:reqwest-ytmapi", "dep:futures-util"]
 
 [[example]]
 name = "spike_spotify"
