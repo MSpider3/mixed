@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 /// Application configuration persisted to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// Path to the music library directory.
     pub music_dir: Option<String>,
@@ -115,15 +116,29 @@ pub fn config_path() -> PathBuf {
 impl AppConfig {
     /// Load config from disk or create default.
     pub fn load() -> Self {
-        let path = config_path();
-        if path.exists() {
-            if let Ok(data) = fs::read_to_string(&path) {
-                if let Ok(config) = serde_json::from_str(&data) {
-                    return config;
-                }
+        Self::load_from(&config_path())
+    }
+
+    /// Load the config at `path`. A file that cannot be read as a config is moved
+    /// to `<path>.bad`, so that the next save does not destroy it.
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(data) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str(&data) {
+            Ok(config) => config,
+            Err(e) => {
+                let bad = path.with_extension("json.bad");
+                log::warn!(
+                    "{} is not a valid config ({}); keeping it as {} and using defaults",
+                    path.display(),
+                    e,
+                    bad.display()
+                );
+                let _ = fs::rename(path, bad);
+                Self::default()
             }
         }
-        Self::default()
     }
 
     /// Save config to disk.
@@ -132,5 +147,42 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_missing_fields_takes_their_defaults() {
+        let dir = tempfile_dir("partial");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"volume": 33}"#).unwrap();
+        let config = AppConfig::load_from(&path);
+        assert_eq!(config.volume, 33);
+        assert!(config.visualizer_enabled);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_broken_config_is_kept_aside_not_overwritten() {
+        let dir = tempfile_dir("broken");
+        let path = dir.join("config.json");
+        fs::write(&path, "{ not json").unwrap();
+        let config = AppConfig::load_from(&path);
+        assert_eq!(config.volume, AppConfig::default().volume);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("config.json.bad")).unwrap(),
+            "{ not json"
+        );
+    }
+
+    fn tempfile_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mixed_cfg_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

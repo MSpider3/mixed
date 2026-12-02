@@ -207,6 +207,8 @@ pub struct SourceView {
     pub nav_stack: Vec<BrowseFolderState>,
     /// In-memory cache of container children: container_id -> Vec<BrowseItem>.
     pub cache: std::collections::HashMap<String, Vec<BrowseItem>>,
+    /// Containers in `cache` whose later pages have not all arrived.
+    pub partial: std::collections::HashSet<String>,
     pub cursor: usize,
     pub search_cursor: usize,
     pub loading: bool,
@@ -336,7 +338,13 @@ impl SourceView {
         }
 
         let mut found = false;
-        for list in [&mut self.flat, &mut self.search_results] {
+        // A folder that is open shows its own rows: a late reply must not land in them
+        let nested_lists = if self.nav_stack.is_empty() {
+            vec![&mut self.flat, &mut self.search_results]
+        } else {
+            vec![&mut self.search_results]
+        };
+        for list in nested_lists {
             if let Some(idx) = list.iter().position(|it| it.id == parent_id) {
                 found = true;
                 let depth = list[idx].depth + 1;
@@ -374,6 +382,24 @@ impl SourceView {
             .search_cursor
             .min(self.search_results.len().saturating_sub(1));
         true
+    }
+
+    /// Note that a page of `parent_id` arrived; `has_more` is false for the last one.
+    pub fn note_page(&mut self, parent_id: &str, has_more: bool) {
+        if has_more {
+            self.partial.insert(parent_id.to_string());
+        } else {
+            self.partial.remove(parent_id);
+        }
+    }
+
+    /// Forget the children of containers that never arrived completely (after an
+    /// error), so that opening them again fetches them again.
+    pub fn drop_partial(&mut self) {
+        for id in self.partial.drain() {
+            self.cache.remove(&id);
+            self.expanded.remove(&id);
+        }
     }
 
     /// Append an incremental page of items to the container's cache and active flat list.
@@ -711,6 +737,31 @@ mod tests {
         view.drill_down(&item("shelf", true));
         view.expand("shelf", vec![item("p1", true)]);
         assert_eq!(ids(&view), vec![("p1", 0)]);
+    }
+
+    #[test]
+    fn a_late_reply_is_cached_but_not_shown_in_an_open_folder() {
+        let mut view = SourceView {
+            flat: vec![item("a", true)],
+            ..Default::default()
+        };
+        view.drill_down(&item("a", true));
+        view.flat = vec![item("x", true)];
+        view.expand("x", vec![item("t1", false)]);
+        assert_eq!(view.flat.len(), 1);
+        assert!(view.cache.contains_key("x"));
+    }
+
+    #[test]
+    fn a_page_error_drops_the_partial_cache_entry() {
+        let mut view = SourceView::default();
+        view.expand("p", vec![item("t1", false)]);
+        view.note_page("p", true);
+        view.expand("q", vec![item("t2", false)]);
+        view.note_page("q", false);
+        view.drop_partial();
+        assert!(!view.cache.contains_key("p"));
+        assert!(view.cache.contains_key("q"));
     }
 
     #[test]

@@ -23,8 +23,25 @@ pub struct YtDlp {
     /// Set once YouTube has asked to sign in: from then on downloads carry the
     /// user's cookie. Until then it stays out of yt-dlp's hands.
     sign_in_needed: Arc<AtomicBool>,
+    /// yt-dlp format selector for the audio to play.
+    pub audio_format: String,
     /// Audio URLs found by `stream_url`, by video id: URL and file extension.
     urls: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, String)>>>,
+}
+
+/// The audio formats played from YouTube, in order of preference.
+const DEFAULT_AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec^=mp4a]/bestaudio[acodec^=mp3]/bestaudio[ext=aac]";
+
+/// How long yt-dlp may take to find a track's audio URL.
+const STREAM_URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A YouTube video id as it goes into yt-dlp's output template: no path
+/// separators or template syntax.
+fn valid_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Unix time at which a YouTube media URL stops working (its `expire` parameter).
@@ -130,8 +147,19 @@ impl YtDlp {
             custom_path,
             extra_args,
             sign_in_needed: Arc::default(),
+            audio_format: DEFAULT_AUDIO_FORMAT.to_string(),
             urls: Arc::default(),
         }
+    }
+
+    /// Use `quality` (the `yt_audio_quality` setting) as the format selector,
+    /// unless it is the default "bestaudio", which keeps the built-in one.
+    pub fn with_quality(mut self, quality: &str) -> Self {
+        let quality = quality.trim();
+        if !quality.is_empty() && quality != "bestaudio" {
+            self.audio_format = quality.to_string();
+        }
+        self
     }
 
     /// The URL a track's audio can be fetched from, and its file extension. yt-dlp
@@ -142,6 +170,9 @@ impl YtDlp {
         video_id: &str,
         format: &str,
     ) -> Result<(String, String), String> {
+        if !valid_video_id(video_id) {
+            return Err(format!("Not a YouTube video id: {}", video_id));
+        }
         if let Some((url, ext)) = self.urls.lock().ok().and_then(|u| u.get(video_id).cloned()) {
             if url_fresh(&url) {
                 return Ok((url, ext));
@@ -155,6 +186,8 @@ impl YtDlp {
                 "-f",
                 format,
                 "--no-playlist",
+                "--socket-timeout",
+                "20",
                 "--print",
                 "%(url)s",
                 "--print",
@@ -167,9 +200,9 @@ impl YtDlp {
                 .args(["--", video_id])
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true);
-            let output = cmd
-                .output()
+            let output = tokio::time::timeout(STREAM_URL_TIMEOUT, cmd.output())
                 .await
+                .map_err(|_| "yt-dlp took too long to find the audio".to_string())?
                 .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -286,7 +319,14 @@ impl YtDlp {
         progress: &Arc<DownloadProgress>,
         on_streamable: impl FnOnce(PathBuf),
     ) -> Result<PathBuf, String> {
+        if !valid_video_id(video_id) {
+            return Err(format!("Not a YouTube video id: {}", video_id));
+        }
         if let Some(cached) = Self::find_cached(video_id) {
+            // Playing it makes it the newest file, so eviction leaves it for last
+            if let Ok(file) = std::fs::File::options().write(true).open(&cached) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             return Ok(cached);
         }
 
@@ -339,6 +379,8 @@ impl YtDlp {
             "-f",
             format,
             "--no-playlist",
+            "--socket-timeout",
+            "20",
             // Keep the file exactly as downloaded: the m4a fix-up would rewrite it
             // after the download, while it may already be playing.
             "--fixup",
@@ -419,42 +461,44 @@ impl YtDlp {
 
     /// Evict oldest cache files until total cache size is under max_mb.
     pub fn evict_cache(max_mb: usize) {
-        let cache_dir = Self::cache_dir();
-        let max_bytes = (max_mb as u64) * 1024 * 1024;
-        let Ok(entries) = std::fs::read_dir(&cache_dir) else {
+        let Ok(entries) = std::fs::read_dir(Self::cache_dir()) else {
             return;
         };
-
-        let mut files = Vec::new();
-        let mut total_size = 0u64;
-
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let size = meta.len();
-                    total_size += size;
-                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    files.push((entry.path(), size, mtime));
-                }
-            }
-        }
-
-        if total_size <= max_bytes {
-            return;
-        }
-
-        // Sort oldest first
-        files.sort_by_key(|f| f.2);
-
-        for (path, size, _) in files {
-            if total_size <= max_bytes {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total_size = total_size.saturating_sub(size);
-            }
+        let files: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((entry.path(), meta.len(), mtime))
+            })
+            .collect();
+        for path in eviction_victims(files, (max_mb as u64) * 1024 * 1024) {
+            let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Which of `files` (path, size, mtime) to delete to get under `max_bytes`:
+/// oldest first, never the newest file nor a `.part` (a download in progress).
+fn eviction_victims(
+    mut files: Vec<(PathBuf, u64, std::time::SystemTime)>,
+    max_bytes: u64,
+) -> Vec<PathBuf> {
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort_by_key(|f| f.2);
+    files.pop(); // the newest
+    let mut victims = Vec::new();
+    for (path, size, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if path.extension().is_some_and(|ext| ext == "part") {
+            continue;
+        }
+        total = total.saturating_sub(size);
+        victims.push(path);
+    }
+    victims
 }
 
 #[cfg(test)]
@@ -506,6 +550,34 @@ mod tests {
             "ERROR: [youtube] x: Video unavailable"
         );
         assert_eq!(explain_failure("", false), "yt-dlp download failed");
+    }
+
+    #[test]
+    fn video_ids_cannot_carry_path_or_template_syntax() {
+        assert!(valid_video_id("dQw4w9WgXcQ"));
+        assert!(valid_video_id("a_b-c1"));
+        assert!(!valid_video_id("../../etc/passwd"));
+        assert!(!valid_video_id("abc%(ext)s"));
+        assert!(!valid_video_id("short"));
+        assert!(!valid_video_id(&"a".repeat(21)));
+    }
+
+    #[test]
+    fn eviction_keeps_the_newest_file_and_partial_downloads() {
+        use std::time::{Duration, SystemTime};
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let f = |n: &str, size, t| (PathBuf::from(n), size, at(t));
+        let files = vec![
+            f("old.m4a", 100, 1),
+            f("other.m4a.part", 100, 2),
+            f("mid.m4a", 100, 3),
+            f("new.m4a", 100, 4),
+        ];
+        assert_eq!(
+            eviction_victims(files.clone(), 0),
+            vec![PathBuf::from("old.m4a"), PathBuf::from("mid.m4a")]
+        );
+        assert_eq!(eviction_victims(files, 350), vec![PathBuf::from("old.m4a")]);
     }
 
     #[test]
