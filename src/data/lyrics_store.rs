@@ -52,6 +52,11 @@ fn none_marker(track: &TrackRef) -> PathBuf {
     cache_dir().join(format!("{}.none", cache_key(track)))
 }
 
+/// Where a track's timing offset (milliseconds) is kept.
+fn offset_path(track: &TrackRef) -> PathBuf {
+    cache_dir().join(format!("{}.offset", cache_key(track)))
+}
+
 /// The `.lrc` file next to a local track.
 fn adjacent_path(track: &TrackRef) -> Option<PathBuf> {
     track.local_path().map(|p| p.with_extension("lrc"))
@@ -69,6 +74,41 @@ pub fn load(track: &TrackRef) -> Option<Lyrics> {
         .or_else(|| track.local_path().and_then(lyrics::load_embedded_lyrics))
 }
 
+/// The file `load` reads the track's saved lyrics from.
+fn lyrics_path(track: &TrackRef) -> Option<PathBuf> {
+    Some(cached_path(track))
+        .filter(|p| p.exists())
+        .or_else(|| adjacent_path(track).filter(|p| p.exists()))
+}
+
+/// The provider the saved lyrics came from, when mixed wrote them.
+pub fn load_source(track: &TrackRef) -> Option<String> {
+    let content = std::fs::read_to_string(lyrics_path(track)?).ok()?;
+    content.lines().take(3).find_map(|l| {
+        let name = l.trim().strip_prefix("[src:")?.strip_suffix(']')?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    })
+}
+
+/// The shift of the lyrics timing the user set for a track, in milliseconds
+/// (positive: the lyrics come later).
+pub fn load_offset(track: &TrackRef) -> i64 {
+    std::fs::read_to_string(offset_path(track))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Remember the lyrics timing shift of a track; zero removes it.
+pub fn save_offset(track: &TrackRef, offset_ms: i64) -> std::io::Result<()> {
+    if offset_ms == 0 {
+        let _ = std::fs::remove_file(offset_path(track));
+        return Ok(());
+    }
+    std::fs::create_dir_all(cache_dir())?;
+    std::fs::write(offset_path(track), offset_ms.to_string())
+}
+
 /// True if an earlier search found no lyrics for the track.
 pub fn is_marked_none(track: &TrackRef) -> bool {
     none_marker(track).exists()
@@ -84,6 +124,7 @@ pub fn user_file(track: &TrackRef) -> Option<PathBuf> {
 pub fn save(track: &TrackRef, text: &str, beside_song: bool) -> std::io::Result<PathBuf> {
     let content = format!("{}\n{}\n", APP_MARKER, text.trim_end());
     let _ = std::fs::remove_file(none_marker(track));
+    let _ = std::fs::remove_file(offset_path(track));
     let cached = cached_path(track);
 
     if let Some(adjacent) = adjacent_path(track).filter(|_| beside_song) {
@@ -100,6 +141,7 @@ pub fn save(track: &TrackRef, text: &str, beside_song: bool) -> std::io::Result<
 
 /// Remove what mixed saved for a track. A lyrics file the user made is left alone.
 pub fn forget(track: &TrackRef) {
+    let _ = std::fs::remove_file(offset_path(track));
     let _ = std::fs::remove_file(cached_path(track));
     let _ = std::fs::remove_file(none_marker(track));
     if let Some(adjacent) = adjacent_path(track).filter(|p| is_app_file(p)) {
@@ -168,6 +210,25 @@ mod tests {
         assert!(is_marked_none(&track));
         forget(&track);
         assert!(!is_marked_none(&track));
+    }
+
+    #[test]
+    fn offset_and_source_round_trip() {
+        let track = TrackRef::Spotify("spotify:track:TestLyricsOffset01".into());
+        forget(&track);
+        assert_eq!(load_offset(&track), 0);
+        save_offset(&track, -300).unwrap();
+        assert_eq!(load_offset(&track), -300);
+
+        save(&track, "[src:Test Provider]\n[00:01.00]hi", false).unwrap();
+        assert_eq!(load_source(&track).as_deref(), Some("Test Provider"));
+        assert_eq!(load_offset(&track), 0, "new lyrics start without a shift");
+        assert!(matches!(load(&track), Some(Lyrics::Synced(d)) if d.lines.len() == 1));
+
+        save_offset(&track, 100).unwrap();
+        save_offset(&track, 0).unwrap();
+        assert_eq!(load_offset(&track), 0);
+        forget(&track);
     }
 
     #[test]

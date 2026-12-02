@@ -265,6 +265,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.open_lyrics_picker();
             }
         }
+        // Lyrics too early: delay them; too late: bring them forward
+        KeyCode::Char('.') => app.adjust_lyrics_offset(100),
+        KeyCode::Char(',') => app.adjust_lyrics_offset(-100),
 
         // Navigation
         KeyCode::Up | KeyCode::Char('k') => scroll_up(app),

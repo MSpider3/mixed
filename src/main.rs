@@ -216,6 +216,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Frame clock for word-synced lyrics, whose fill must look smooth
+    let frame_rx = crossbeam_channel::tick(Duration::from_millis(40));
+
     let mut resize_pending = false;
     let mut last_resize_time = Instant::now();
 
@@ -384,6 +387,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if terminal.clear().is_err() {
                         break;
                     }
+                    app.refresh_needed = true;
+                }
+            }
+            recv(frame_rx) -> _ => {
+                if app.lyrics_animating() {
                     app.refresh_needed = true;
                 }
             }
