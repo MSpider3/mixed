@@ -24,3 +24,6 @@ config.json
 *.env
 .env*
 
+
+# Local testing files and cache (see ../CLAUDE.md)
+/.claude/

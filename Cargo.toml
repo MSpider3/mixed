@@ -86,6 +86,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Debug info made debug builds grow past 20 GB, and each test program 300 MB.
+# Panics still name the file and line, and backtraces the functions.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+
 # Linux-only: D-Bus/MPRIS stack (playerctl, GNOME media controls)
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
