@@ -11,6 +11,9 @@ use crate::sources::{LyricsCandidate, LyricsQuery, SourceRequest};
 /// Rows of the picker above the matches: "Automatic" and "No lyrics".
 pub const PICKER_FIXED_ROWS: usize = 2;
 
+/// Largest shift of the lyrics timing the keys can set.
+const MAX_LYRICS_OFFSET_MS: i64 = 30_000;
+
 /// The list of other lyrics for the playing track, opened from the Now Playing view.
 #[derive(Debug, Clone)]
 pub struct LyricsPicker {
@@ -52,6 +55,8 @@ impl App {
     pub(super) fn clear_lyrics(&mut self) {
         self.current_lyrics = None;
         self.current_plain_lyrics = None;
+        self.lyrics_source = None;
+        self.lyrics_offset_ms = 0;
         self.lyrics_searching = false;
         self.lyrics_picker = None;
     }
@@ -72,6 +77,25 @@ impl App {
         self.refresh_needed = true;
     }
 
+    /// Shift the timing of the playing track's synced lyrics by `delta_ms` and keep it.
+    pub fn adjust_lyrics_offset(&mut self, delta_ms: i64) {
+        if self.current_lyrics.is_none() {
+            return;
+        }
+        let Some(track) = self.playlist.current_entry().map(|e| e.id.clone()) else {
+            return;
+        };
+        self.lyrics_offset_ms =
+            (self.lyrics_offset_ms + delta_ms).clamp(-MAX_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS);
+        if let Err(e) = lyrics_store::save_offset(&track, self.lyrics_offset_ms) {
+            log::warn!("Could not save the lyrics offset: {}", e);
+        }
+        self.set_status(format!(
+            "Lyrics offset {:+.1} s",
+            self.lyrics_offset_ms as f64 / 1000.0
+        ));
+    }
+
     /// Show the lyrics of the track that starts playing: the ones it already has
     /// (saved, next to the file, or in its tags), else what a search online finds.
     pub(super) fn load_lyrics_for_current(&mut self) {
@@ -81,6 +105,8 @@ impl App {
         };
         if let Some(lyrics) = lyrics_store::load(&track) {
             self.show_lyrics(lyrics);
+            self.lyrics_source = lyrics_store::load_source(&track);
+            self.lyrics_offset_ms = lyrics_store::load_offset(&track);
         } else if !lyrics_store::is_marked_none(&track) {
             // Spotify has lyrics of its own for its tracks: those are asked for first
             match (&track, self.player.as_ref()) {
@@ -112,11 +138,13 @@ impl App {
             self.lyrics_searching = false;
             return;
         };
-        match lyrics_store::save(track, text, self.config.save_lyrics_next_to_songs) {
+        let saved = format!("[src:{}]\n{}", provider, text.trim_start());
+        match lyrics_store::save(track, &saved, self.config.save_lyrics_next_to_songs) {
             Ok(path) => log::info!("Saved lyrics from {} to {}", provider, path.display()),
             Err(e) => log::warn!("Could not save lyrics: {}", e),
         }
         self.show_lyrics(lyrics);
+        self.lyrics_source = Some(provider.to_string());
         self.set_status(format!("Lyrics from {}", provider));
     }
 

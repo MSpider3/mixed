@@ -261,6 +261,7 @@ mixed --play /path/to/song.flac
 | `v` | Toggle spectrum/braille visualizer mode | Display |
 | `m` | Toggle full lyrics / 3-line timed lyrics view | Display |
 | `y` | Choose other lyrics for the playing track | Now Playing |
+| `,` / `.` | Show the synced lyrics 0.1 s earlier / later (kept for the track) | Now Playing |
 | `↑` / `↓`, `Enter`, `/`, `Esc` | Move, use the selected row, search with your own words, close | Lyrics list |
 | `b` / `B` | Search artist in default web browser | Web Search |
 

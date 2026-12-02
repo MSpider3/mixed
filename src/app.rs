@@ -130,6 +130,12 @@ pub struct App {
     pub current_lyrics: Option<LyricsData>,
     /// Plain (unsynced) lyrics of the playing track; `current_lyrics` holds synced ones.
     pub current_plain_lyrics: Option<Vec<String>>,
+    /// Provider the playing track's lyrics came from, when known.
+    pub lyrics_source: Option<String>,
+    /// Shift of the lyrics timing for the playing track in ms (positive: lyrics later).
+    pub lyrics_offset_ms: i64,
+    /// Last player position seen by the lyrics and when, to move smoothly between updates.
+    lyrics_clock: std::cell::Cell<Option<(u64, std::time::Instant)>>,
     /// True while the playing track's lyrics are being looked up online.
     pub lyrics_searching: bool,
     /// The list of other lyrics for the playing track, while it is open.
@@ -301,6 +307,9 @@ impl App {
             audio_summary: None,
             current_lyrics: None,
             current_plain_lyrics: None,
+            lyrics_source: None,
+            lyrics_offset_ms: 0,
+            lyrics_clock: std::cell::Cell::new(None),
             lyrics_searching: false,
             lyrics_picker: None,
             now_playing_meta: None,
@@ -431,6 +440,43 @@ impl App {
         } else {
             elapsed
         }
+    }
+
+    /// Position for the lyrics at draw time: the player's, moved on by the time since
+    /// it was last updated (the audio thread updates it only every few tens of ms),
+    /// minus the track's lyrics offset.
+    pub fn lyrics_time_secs(&self) -> f64 {
+        let ms = self.display_elapsed_ms();
+        let running = self.pending_seek.is_none()
+            && self
+                .player()
+                .is_some_and(|p| p.is_playing() && !p.is_paused());
+        let now = std::time::Instant::now();
+        let (anchor_ms, since) = match self.lyrics_clock.get() {
+            Some((a, at)) if a == ms => (a, at),
+            _ => (ms, now),
+        };
+        self.lyrics_clock.set(Some((anchor_ms, since)));
+        let moved = if running {
+            now.duration_since(since)
+                .min(std::time::Duration::from_millis(100))
+        } else {
+            std::time::Duration::ZERO
+        };
+        ms as f64 / 1000.0 + moved.as_secs_f64() - self.lyrics_offset_ms as f64 / 1000.0
+    }
+
+    /// True while the visible lyrics move with the music and need frequent redraws.
+    pub fn lyrics_animating(&self) -> bool {
+        self.active_panel == ActivePanel::NowPlaying
+            && self.lyrics_picker.is_none()
+            && self
+                .current_lyrics
+                .as_ref()
+                .is_some_and(|l| l.has_word_timestamps())
+            && self
+                .player()
+                .is_some_and(|p| p.is_playing() && !p.is_paused())
     }
 
     pub fn finalize_player_init(&mut self, mut player: Player) {

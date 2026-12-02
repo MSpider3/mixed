@@ -52,6 +52,7 @@ fn render_instructions(f: &mut Frame, area: Rect, app: &App) {
             ("a d", "seek"),
             ("m", "lyrics"),
             ("y", "other lyrics"),
+            (", .", "lyrics timing"),
             ("v", "visualizer"),
             ("F6", "keys"),
         ],
@@ -529,18 +530,13 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
     }
     if let Some(entry) = app.playlist.current_entry() {
         if app.show_full_lyrics {
+            let body = lyrics_header(f, app, area);
             if let Some(ref lyrics_data) = app.current_lyrics {
-                lyrics_widget::render_full_timed_lyrics(
-                    f,
-                    area,
-                    lyrics_data,
-                    app.display_elapsed_secs(),
-                    app.lyrics_scroll,
-                );
+                lyrics_widget::render_synced_lyrics(f, body, lyrics_data, app.lyrics_time_secs());
                 return;
             }
             if let Some(ref lines) = app.current_plain_lyrics {
-                lyrics_widget::render_untimed_lyrics(f, area, lines, app.lyrics_scroll);
+                lyrics_widget::render_untimed_lyrics(f, body, lines, app.lyrics_scroll);
                 return;
             }
             match &entry.metadata.lyrics {
@@ -550,16 +546,10 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                         is_timed: true,
                         word_timestamps: Vec::new(),
                     };
-                    lyrics_widget::render_full_timed_lyrics(
-                        f,
-                        area,
-                        &data,
-                        app.display_elapsed_secs(),
-                        app.lyrics_scroll,
-                    );
+                    lyrics_widget::render_synced_lyrics(f, body, &data, app.lyrics_time_secs());
                 }
                 LyricsKind::Untimed(lines) => {
-                    lyrics_widget::render_untimed_lyrics(f, area, lines, app.lyrics_scroll);
+                    lyrics_widget::render_untimed_lyrics(f, body, lines, app.lyrics_scroll);
                 }
                 LyricsKind::None => {
                     let msg = if app.lyrics_searching {
@@ -575,12 +565,7 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
             }
         } else {
             if let Some(ref lyrics_data) = app.current_lyrics {
-                lyrics_widget::render_constrained_lyrics(
-                    f,
-                    area,
-                    lyrics_data,
-                    app.display_elapsed_secs(),
-                );
+                lyrics_widget::render_synced_lyrics(f, area, lyrics_data, app.lyrics_time_secs());
                 return;
             }
             let lyrics = match &app.current_plain_lyrics {
@@ -594,12 +579,7 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                         is_timed: true,
                         word_timestamps: Vec::new(),
                     };
-                    lyrics_widget::render_constrained_lyrics(
-                        f,
-                        area,
-                        &data,
-                        app.display_elapsed_secs(),
-                    );
+                    lyrics_widget::render_synced_lyrics(f, area, &data, app.lyrics_time_secs());
                 }
                 LyricsKind::Untimed(_) => {
                     let lines = vec![
@@ -625,6 +605,41 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 LyricsKind::None => {}
             }
         }
+    }
+}
+
+/// Draw the dim "source · sync level" line on top of the full lyrics view and return
+/// the area left for the lyrics.
+fn lyrics_header(f: &mut Frame, app: &App, area: Rect) -> Rect {
+    let sync = match (&app.current_lyrics, &app.current_plain_lyrics) {
+        (Some(data), _) if data.has_word_timestamps() => "word-synced",
+        (Some(_), _) => "line-synced",
+        (None, Some(_)) => "plain text",
+        (None, None) => return area,
+    };
+    if area.height < 4 {
+        return area;
+    }
+    let mut label = match &app.lyrics_source {
+        Some(source) => format!("{} · {}", source, sync),
+        None => sync.to_string(),
+    };
+    if app.lyrics_offset_ms != 0 {
+        label.push_str(&format!(
+            " · offset {:+.1} s",
+            app.lyrics_offset_ms as f64 / 1000.0
+        ));
+    }
+    let header = Rect { height: 1, ..area };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(label, Style::default().fg(C_DIM))))
+            .alignment(ratatui::layout::Alignment::Center),
+        header,
+    );
+    Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
     }
 }
 
@@ -1966,6 +1981,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("v", "Toggle spectrum/braille visualizer mode"),
             ("m", "Toggle full lyrics / 3-line timed lyrics view"),
             ("y", "Choose other lyrics (Now Playing)"),
+            (", / .", "Lyrics 0.1 s earlier / later (kept per track)"),
             ("Enter / Esc", "Lyrics list: use / close (/ to search)"),
             ("b / B", "Search playing artist on Google in browser"),
         ],
