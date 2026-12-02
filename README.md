@@ -103,7 +103,7 @@ Seamlessly search, browse, enqueue, and play music across multiple sources in on
 - **YouTube Music (`Ctrl+3` / `Alt+3`)**: Search and browse YouTube Music tracks with background audio caching and 50% sequential prefetch via `yt-dlp`. Tracks are streamed in pieces like YouTube Music apps do, so playback starts with the first piece and seeking is immediate; the audio URLs of the next tracks are found ahead of time. Search works without an account. `Enter` in the YouTube Library tab signs in through a browser window that only `mixed` uses, so the sign-in lasts instead of expiring like a copied cookie; it adds your own library and is used for downloads when YouTube asks for a signed-in session. `yt-dlp` needs a JavaScript runtime (Deno or Node.js).
 - **Unified Queue (`Ctrl+4` / `Alt+4`)**: Mix tracks from local files, Spotify, and YouTube in a single queue with automatic cross-source advancing. The queue, including remote tracks, is restored on the next launch.
 
-Remote libraries and search results are shown as a tree like the local library: `Enter` opens and closes albums, playlists and folders. Each source remembers its own tab and cursor. A track that fails to load is skipped, and playback stops after three failures in a row. Lyrics are shown for every source: from the song's own `.lrc` file or tags, from Spotify, or looked up online (see [Lyrics](docs/lyrics.md)).
+Remote libraries and search results are shown as a tree like the local library: `→` (or `Space`) opens an album, playlist or folder and `←` goes back, while `Enter` queues all its tracks (again: takes them out). Each source remembers its own tab and cursor. A track that fails to load is skipped, and playback stops after three failures in a row. Lyrics are shown for every source: from the song's own `.lrc` file or tags, from Spotify, or looked up online (see [Lyrics](docs/lyrics.md)).
 
 ---
 
@@ -245,7 +245,8 @@ mixed --play /path/to/song.flac
 | `r` | Cycle repeat mode (off → track → queue) | Playback |
 | `R` | Start the radio of the selected or playing Spotify / YouTube track: similar songs, queued after the current one | Playback |
 | `Enter` | Enqueue or dequeue selected item / Play selected queue item | Queue / Library / Search |
-| `Enter` | Open or close the selected album, playlist or folder; sign in when not connected | Spotify / YouTube |
+| `Enter` | Queue (or take out) all tracks of the selected album, playlist or folder, or play the track; sign in when not connected | Spotify / YouTube |
+| `→` / `Space` | Open the selected album, playlist or folder (`←` goes back) | Spotify / YouTube |
 | `Enter` on "Add all N tracks" | Queue every track of the open folder (again: take them out) | Spotify / YouTube |
 | `c` | Sign in with your own Spotify Client ID / paste a YouTube cookie | Spotify / YouTube Library |
 | `Alt + Enter` | Enqueue selected item and play immediately | Library / Search |

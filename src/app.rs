@@ -395,6 +395,9 @@ impl App {
         if let Err(e) = crate::config::credentials::Credentials::load_result() {
             app.set_status(e);
         }
+        if app.config.recovered_from_bad_file {
+            app.set_status("config.json had an error; saved as config.json.bad, using defaults");
+        }
 
         app
     }
@@ -406,6 +409,20 @@ impl App {
         self.refresh_needed = true;
     }
 
+    /// True once audio start-up has finished without a player.
+    pub fn audio_missing(&self) -> bool {
+        self.player.is_none() && !self.player_loading
+    }
+
+    /// Show the "No audio device" message when there is no player; true if shown.
+    fn warn_if_no_audio(&mut self) -> bool {
+        let missing = self.audio_missing();
+        if missing {
+            self.set_status(NO_AUDIO_MSG);
+        }
+        missing
+    }
+
     pub fn player(&self) -> Option<&Player> {
         self.player.as_ref()
     }
@@ -415,6 +432,9 @@ impl App {
     }
 
     pub fn display_elapsed_ms(&self) -> u64 {
+        if self.stopped {
+            return 0;
+        }
         let elapsed = if let Some(seek) = self.pending_seek {
             seek.as_millis() as u64
         } else {
@@ -601,7 +621,18 @@ impl App {
                     }
                     self.buffering = false;
                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                    self.set_status(format!("Playback error: {}", error));
+                    let title = self
+                        .playlist
+                        .current_entry()
+                        .map(|e| e.metadata.display_title(self.config.strip_track_numbers));
+                    match title {
+                        Some(title)
+                            if error == crate::audio::symphonia_source::OPUS_UNSUPPORTED =>
+                        {
+                            self.set_status(format!("Can't play {}: {}", title, error));
+                        }
+                        _ => self.set_status(format!("Playback error: {}", error)),
+                    }
                     if self.consecutive_failures >= 3 {
                         self.stop();
                         self.set_status("Playback stopped: 3 consecutive track failures");
@@ -1174,6 +1205,7 @@ impl App {
                     self.playlist.shuffle = state.shuffle;
                     self.playlist.current = order.iter().position(|&i| i == current).unwrap_or(0);
                     self.playlist.play_order = order;
+                    *self.playlist.cached_visual_items.borrow_mut() = None;
                 } else {
                     self.playlist.current = current;
                     self.playlist.set_shuffle(state.shuffle);
@@ -1373,6 +1405,7 @@ impl App {
     }
 
     pub fn play_current(&mut self) {
+        self.warn_if_no_audio();
         self.stopped = false;
         self.pending_pause = false;
         self.prefetched_video_id = None;
@@ -1575,6 +1608,7 @@ impl App {
     }
 
     pub fn volume_up(&mut self) {
+        self.warn_if_no_audio();
         if let Some(p) = self.player.as_mut() {
             p.volume_up()
         };
@@ -1583,6 +1617,7 @@ impl App {
     }
 
     pub fn volume_down(&mut self) {
+        self.warn_if_no_audio();
         if let Some(p) = self.player.as_mut() {
             p.volume_down()
         };
@@ -1619,6 +1654,7 @@ impl App {
     }
 
     pub fn toggle_pause(&mut self) {
+        self.warn_if_no_audio();
         if self.restart_if_stopped() {
             return;
         }
@@ -1883,7 +1919,8 @@ impl App {
 
         // Auto-dismiss status message after 3 seconds (B1/Q1)
         if let Some(at) = self.status_msg_at {
-            if at.elapsed().as_secs() >= 3 {
+            let sticky = self.audio_missing() && self.status_msg.as_deref() == Some(NO_AUDIO_MSG);
+            if at.elapsed().as_secs() >= 3 && !sticky {
                 self.status_msg = None;
                 self.status_msg_at = None;
                 self.refresh_needed = true;
@@ -2036,7 +2073,17 @@ impl App {
         let was_empty = self.playlist.is_empty();
         let old_len = self.playlist.len();
 
-        if all_enqueued {
+        if all_enqueued && play_now {
+            // Play now never dequeues: jump to the first of these tracks.
+            let first = &tracks[0].0;
+            if let Some(real) = self.playlist.entries.iter().position(|e| &e.id == first) {
+                if let Some(pos) = self.playlist.play_order.iter().position(|&o| o == real) {
+                    self.playlist.current = pos;
+                    self.play_current();
+                    self.active_panel = ActivePanel::NowPlaying;
+                }
+            }
+        } else if all_enqueued {
             // Dequeue: remove all matching tracks from the playlist
             let remove_set: std::collections::HashSet<_> =
                 tracks.iter().map(|(id, _)| id.clone()).collect();
@@ -2665,9 +2712,43 @@ fn open_browser_url(url: String) {
     });
 }
 
+/// Status shown while no audio device is available.
+pub const NO_AUDIO_MSG: &str = "No audio device";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> App {
+        let (mpris_tx, _mpris_rx) = crossbeam_channel::bounded(8);
+        let (vis_tx, _vis_rx) = crossbeam_channel::bounded(1);
+        App::new(AppConfig::default(), mpris_tx, vis_tx)
+    }
+
+    fn tracks(names: &[&str]) -> Vec<(TrackRef, TrackMetadata)> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    TrackRef::Local(std::path::PathBuf::from(n)),
+                    TrackMetadata::default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn play_now_on_a_queued_track_keeps_it_and_jumps_to_it() {
+        let mut app = test_app();
+        let all = tracks(&["a.mp3", "b.mp3", "c.mp3"]);
+        app.toggle_enqueue_tracks(&all, false);
+        app.toggle_enqueue_tracks(&all[2..], true);
+        assert_eq!(app.playlist.len(), 3);
+        assert_eq!(app.playlist.current_real_index(), Some(2));
+        // Without play-now the same call still dequeues
+        app.toggle_enqueue_tracks(&all[2..], false);
+        assert_eq!(app.playlist.len(), 2);
+    }
 
     #[test]
     fn test_source_tab_indices_and_labels() {

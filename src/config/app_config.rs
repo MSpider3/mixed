@@ -47,6 +47,9 @@ pub struct AppConfig {
     /// Unset: the first of Brave, Chrome, Chromium, Vivaldi and Firefox found.
     #[serde(default)]
     pub youtube_browser: Option<String>,
+    /// Set by `load` when config.json was unreadable and moved aside (never saved).
+    #[serde(skip)]
+    pub recovered_from_bad_file: bool,
 }
 
 fn default_true() -> bool {
@@ -79,6 +82,7 @@ impl Default for AppConfig {
             yt_audio_quality: "bestaudio".to_string(),
             save_lyrics_next_to_songs: true,
             youtube_browser: None,
+            recovered_from_bad_file: false,
         }
     }
 }
@@ -136,7 +140,10 @@ impl AppConfig {
                     bad.display()
                 );
                 let _ = fs::rename(path, bad);
-                Self::default()
+                Self {
+                    recovered_from_bad_file: true,
+                    ..Self::default()
+                }
             }
         }
     }
@@ -173,6 +180,7 @@ mod tests {
         let config = AppConfig::load_from(&path);
         assert_eq!(config.volume, AppConfig::default().volume);
         assert!(!path.exists());
+        assert!(config.recovered_from_bad_file);
         assert_eq!(
             fs::read_to_string(dir.join("config.json.bad")).unwrap(),
             "{ not json"

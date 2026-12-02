@@ -330,7 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // ready, so drop it instead of spinning.
                     app.player_rx = None;
                     app.player_loading = false;
-                    app.set_status("No audio device");
+                    app.set_status(mixed::app::NO_AUDIO_MSG);
                     app.refresh_needed = true;
                 }
             }
@@ -340,7 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => {
                         // The audio thread is gone; a closed channel is always ready.
                         app.player_event_rx = None;
-                        app.set_status("No audio device");
+                        app.set_status(mixed::app::NO_AUDIO_MSG);
                         app.refresh_needed = true;
                     }
                 }

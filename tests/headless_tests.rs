@@ -2259,3 +2259,22 @@ fn test_radio_tracks_play_after_the_current_one() {
     assert_eq!(app.playlist.len(), 4, "the seed is not queued twice");
     assert!(app.status_msg.as_deref().unwrap_or("").contains("2 tracks"));
 }
+
+#[test]
+fn lowercase_letter_with_shift_is_the_uppercase_key() {
+    let mut config = AppConfig::load();
+    config.music_dir = Some(std::env::temp_dir().to_string_lossy().into_owned());
+    let (mpris_cmd_tx, _mpris_cmd_rx) = crossbeam_channel::bounded(100);
+    let (vis_wake_tx, _vis_wake_rx) = crossbeam_channel::bounded(1);
+    let mut app = App::new(config, mpris_cmd_tx, vis_wake_tx);
+    app.player_loading = false;
+    app.awaiting_dir_input = false;
+    app.stopped = false;
+
+    let mut key = create_key_event(KeyCode::Char('s'));
+    key.modifiers = KeyModifiers::SHIFT;
+    events::handle_key(&mut app, key);
+
+    assert!(app.stopped, "Shift+s must stop, not toggle shuffle");
+    assert!(!app.playlist.shuffle);
+}

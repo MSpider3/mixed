@@ -115,11 +115,12 @@ pub fn fit_right(text: &str, width: usize) -> String {
 
 /// A total length such as "52 min" or "3h 5m".
 pub fn format_total(secs: u64) -> String {
-    let (hours, mins) = (secs / 3600, (secs % 3600) / 60);
-    if hours > 0 {
-        format!("{}h {}m", hours, mins)
-    } else {
-        format!("{} min", mins)
+    let (hours, mins, rest) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    match (hours, mins, rest) {
+        (0, 0, s) => format!("{} s", s),
+        (0, m, 0) => format!("{} min", m),
+        (0, m, s) => format!("{} min {} s", m, s),
+        (h, m, _) => format!("{}h {}m", h, m),
     }
 }
 
@@ -148,7 +149,10 @@ mod tests {
         assert_eq!(fit("Dancing With A Stranger", 8), "Dancing…");
         assert_eq!(fit("夜に駆ける", 6), "夜に… ");
         assert_eq!(fit_right("4:04", 6), "  4:04");
-        assert_eq!(format_total(52 * 60 + 10), "52 min");
+        assert_eq!(format_total(52 * 60), "52 min");
+        assert_eq!(format_total(47), "47 s");
+        assert_eq!(format_total(108), "1 min 48 s");
+        assert_eq!(format_total(0), "0 s");
         assert_eq!(format_total(3 * 3600 + 5 * 60), "3h 5m");
         assert_eq!(format_secs(244), "4:04");
     }

@@ -337,35 +337,44 @@ impl Playlist {
         }
     }
 
+    /// Move entry `idx` one place earlier in the play order (the order the queue lists).
     pub fn move_up(&mut self, idx: usize) {
+        self.swap_in_play_order(idx, false);
+    }
+
+    /// Move entry `idx` one place later in the play order.
+    pub fn move_down(&mut self, idx: usize) {
+        self.swap_in_play_order(idx, true);
+    }
+
+    fn swap_in_play_order(&mut self, idx: usize, later: bool) {
+        let Some(pos) = self.play_order.iter().position(|&o| o == idx) else {
+            return;
+        };
+        let other = if later { pos + 1 } else { pos.wrapping_sub(1) };
+        if other >= self.play_order.len() {
+            return;
+        }
         *self.cached_visual_items.borrow_mut() = None;
-        if idx > 0 && idx < self.entries.len() {
-            self.entries.swap(idx, idx - 1);
-            for o in &mut self.play_order {
-                if *o == idx {
-                    *o = idx - 1;
-                } else if *o == idx - 1 {
-                    *o = idx;
-                }
-            }
+        self.play_order.swap(pos, other);
+        if self.current == pos {
+            self.current = other;
+        } else if self.current == other {
+            self.current = pos;
         }
     }
 
-    pub fn move_down(&mut self, idx: usize) {
-        *self.cached_visual_items.borrow_mut() = None;
-        if idx + 1 < self.entries.len() {
-            self.entries.swap(idx, idx + 1);
-            for o in &mut self.play_order {
-                if *o == idx {
-                    *o = idx + 1;
-                } else if *o == idx + 1 {
-                    *o = idx;
-                }
-            }
-        }
+    /// The entry listed one row before (or after) entry `idx` in the play order.
+    pub fn neighbor_in_play_order(&self, idx: usize, later: bool) -> usize {
+        let Some(pos) = self.play_order.iter().position(|&o| o == idx) else {
+            return idx;
+        };
+        let other = if later { pos + 1 } else { pos.wrapping_sub(1) };
+        self.play_order.get(other).copied().unwrap_or(idx)
     }
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
+        *self.cached_visual_items.borrow_mut() = None;
         self.shuffle = shuffle;
         if self.entries.is_empty() {
             self.play_order.clear();
@@ -418,7 +427,11 @@ impl Playlist {
             let mut cache = self.cached_visual_items.borrow_mut();
             let mut items = Vec::new();
             let mut prev_parent: Option<PathBuf> = None;
-            for (idx, entry) in self.entries.iter().enumerate() {
+            // Listed in play order: what plays next follows the current track.
+            for &idx in &self.play_order {
+                let Some(entry) = self.entries.get(idx) else {
+                    continue;
+                };
                 if show_folders {
                     let parent = entry
                         .id
@@ -535,6 +548,44 @@ mod tests {
 
     fn add_track(playlist: &mut Playlist, name: &str) {
         playlist.add(PathBuf::from(name), TrackMetadata::default());
+    }
+
+    fn listed_entries(playlist: &Playlist) -> Vec<usize> {
+        playlist
+            .get_visual_items(false, false)
+            .iter()
+            .filter_map(|item| match item {
+                QueueVisualItem::Track { entry_idx, .. } => Some(*entry_idx),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_lists_play_next_right_after_current() {
+        let mut playlist = Playlist::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            add_track(&mut playlist, name);
+        }
+        playlist.play_next(PathBuf::from("n.mp3"), TrackMetadata::default());
+        assert_eq!(listed_entries(&playlist), vec![0, 3, 1, 2]);
+        assert_eq!(playlist.neighbor_in_play_order(0, true), 3);
+        assert_eq!(playlist.neighbor_in_play_order(2, true), 2);
+    }
+
+    #[test]
+    fn move_down_swaps_in_play_order_and_keeps_playing_track() {
+        let mut playlist = Playlist::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            add_track(&mut playlist, name);
+        }
+        playlist.current = 1;
+        playlist.move_down(1);
+        assert_eq!(listed_entries(&playlist), vec![0, 2, 1]);
+        assert_eq!(playlist.current_real_index(), Some(1));
+        playlist.move_up(1);
+        assert_eq!(listed_entries(&playlist), vec![0, 1, 2]);
+        assert_eq!(playlist.current_real_index(), Some(1));
     }
 
     #[test]

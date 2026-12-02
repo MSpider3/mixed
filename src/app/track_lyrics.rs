@@ -105,7 +105,9 @@ impl App {
         };
         if let Some(lyrics) = lyrics_store::load(&track) {
             self.show_lyrics(lyrics);
-            self.lyrics_source = lyrics_store::load_source(&track);
+            // Lyrics without a recorded provider come from the user's own file or the tags
+            self.lyrics_source =
+                lyrics_store::load_source(&track).or_else(|| Some("Local file".to_string()));
             self.lyrics_offset_ms = lyrics_store::load_offset(&track);
         } else if !lyrics_store::is_marked_none(&track) {
             // Spotify has lyrics of its own for its tracks: those are asked for first

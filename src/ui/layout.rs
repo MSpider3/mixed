@@ -489,7 +489,9 @@ fn draw_mini_controls(f: &mut Frame, app: &mut App, area: Rect) {
     }
     app.ui_bounds.mini_controls_rect = Some(area);
 
-    let is_paused = app.player.as_ref().map(|p| p.is_paused()).unwrap_or(true);
+    let is_paused = app.stopped
+        || app.playlist.is_empty()
+        || app.player.as_ref().map(|p| p.is_paused()).unwrap_or(true);
     let play_symbol = if is_paused { "▶" } else { "⏸" };
 
     let spans = vec![
@@ -643,30 +645,42 @@ fn lyrics_header(f: &mut Frame, app: &App, area: Rect) -> Rect {
     }
 }
 
+/// One candidate row: the end (time, sync level, provider) always stays visible;
+/// the title, artist and album are shortened first.
+fn lyrics_picker_row(m: &crate::sources::LyricsCandidate, width: usize) -> String {
+    use crate::sources::LyricsSync;
+    let sync = match m.sync {
+        LyricsSync::Word => "word",
+        LyricsSync::Line => "line",
+        LyricsSync::Plain => "plain",
+    };
+    let mut tail = String::new();
+    if let Some(secs) = m.duration_secs {
+        tail.push_str(&format!(" | {}:{:02}", secs / 60, secs % 60));
+    }
+    tail.push_str(&format!(" | {} | {}", sync, m.provider));
+    let mut head = format!("{} - {}", m.title, m.artist);
+    if let Some(album) = m.album.as_deref().filter(|a| !a.is_empty()) {
+        head.push_str(&format!(" | {}", album));
+    }
+    let head_w = width.saturating_sub(tail.width());
+    format!("{}{}", fit(&head, head_w), tail)
+}
+
 /// The list of other lyrics for the playing track (opened with `y`).
 fn draw_lyrics_picker(f: &mut Frame, app: &App, picker: &crate::app::LyricsPicker, area: Rect) {
-    use crate::sources::LyricsSync;
-
     let mut rows = vec![
         "Automatic: search again".to_string(),
         "No lyrics for this track".to_string(),
     ];
-    rows.extend(picker.matches.iter().map(|m| {
-        let mut row = format!("{} - {}", m.title, m.artist);
-        if let Some(album) = m.album.as_deref().filter(|a| !a.is_empty()) {
-            row.push_str(&format!(" | {}", album));
-        }
-        if let Some(secs) = m.duration_secs {
-            row.push_str(&format!(" | {}:{:02}", secs / 60, secs % 60));
-        }
-        let sync = match m.sync {
-            LyricsSync::Word => "word-synced",
-            LyricsSync::Line => "synced",
-            LyricsSync::Plain => "plain text",
-        };
-        row.push_str(&format!(" | {} | {}", sync, m.provider));
-        row
-    }));
+    // 4 columns for the cursor prefix, 1 for the edge
+    let row_width = (area.width as usize).saturating_sub(5);
+    rows.extend(
+        picker
+            .matches
+            .iter()
+            .map(|m| lyrics_picker_row(m, row_width)),
+    );
 
     let title = app
         .playlist
@@ -1068,7 +1082,7 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
                 let num = if is_playing {
                     "▶".to_string()
                 } else {
-                    (entry_idx + 1).to_string()
+                    (play_pos.get(*entry_idx).map_or(*entry_idx, |&p| p) + 1).to_string()
                 };
                 let mut spans = vec![Span::styled(
                     if is_playing { "▎" } else { " " },
@@ -2040,12 +2054,15 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
             format!("  ── {} ──", section),
             Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
         )));
+        // 2 + 14 + 4 cells come before the description
+        let room = (area.width as usize).saturating_sub(20);
         for (key, what) in matching {
+            let what = fit(what, room);
             help_text.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(fit(key, 14), Style::default().fg(C_CYAN)),
                 Span::styled(" •  ", Style::default().fg(C_DIM)),
-                Span::styled(*what, Style::default().fg(C_FG)),
+                Span::styled(what.trim_end().to_string(), Style::default().fg(C_FG)),
             ]));
         }
     }
@@ -2265,4 +2282,27 @@ fn format_time(ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{}:{:02}", mins, secs)
+}
+
+#[cfg(test)]
+mod picker_row_tests {
+    use super::*;
+    use crate::sources::{LyricsCandidate, LyricsSync};
+
+    #[test]
+    fn picker_row_keeps_provider_and_sync_visible() {
+        let m = LyricsCandidate {
+            provider: "Apple Music (LyricsPlus)",
+            title: "A very long song title that goes on".into(),
+            artist: "Some Artist With A Long Name".into(),
+            album: Some("An Equally Long Album Name".into()),
+            duration_secs: Some(202),
+            sync: LyricsSync::Word,
+            text: String::new(),
+        };
+        let row = lyrics_picker_row(&m, 70);
+        assert_eq!(row.width(), 70);
+        assert!(row.ends_with(" | 3:22 | word | Apple Music (LyricsPlus)"));
+        assert!(row.contains('…'));
+    }
 }

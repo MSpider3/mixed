@@ -9,6 +9,9 @@ use rodio::Source;
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
+
+/// symphonia has no Opus decoder; this is the reason shown to the user.
+pub const OPUS_UNSUPPORTED: &str = "Opus isn't supported yet";
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -206,7 +209,13 @@ impl SymphoniaSource {
 
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|e| format!("Failed to instantiate codec decoder: {}", e))?;
+            .map_err(|e| {
+                if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+                    OPUS_UNSUPPORTED.to_string()
+                } else {
+                    format!("Failed to instantiate codec decoder: {}", e)
+                }
+            })?;
 
         let mut source = Self {
             format,
