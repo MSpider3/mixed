@@ -2196,7 +2196,7 @@ fn test_help_filter_and_search_groups_follow_their_keys() {
         mixed::data::library::LibraryEntry::Directory {
             name: "Folder".into(),
             path: "/mock/folder".into(),
-            children: Vec::new(),
+            children: Default::default(),
         },
         mixed::data::library::LibraryEntry::Track {
             name: "Song".into(),
