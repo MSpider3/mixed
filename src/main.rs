@@ -226,6 +226,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_show_full_lyrics = app.show_full_lyrics;
     let mut last_vis_mode = app.visualizer_mode;
 
+    // Whether the saved queue was restored (or deliberately replaced): only then is the
+    // session saved on exit, so a launch with a file or an early quit keeps the old queue.
+    let mut session_ready = false;
     let never_rx = crossbeam_channel::never::<Vec<LibraryEntry>>();
     let never_player_rx = crossbeam_channel::never::<mixed::audio::player::Player>();
     let never_player_event_rx = crossbeam_channel::never::<mixed::audio::player::PlayerEvent>();
@@ -310,21 +313,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.play_current();
                         } else {
                             app.load_session();
+                            session_ready = true;
                         }
                     } else {
                         app.load_session();
+                        session_ready = true;
                     }
+                    app.refresh_needed = true;
+                } else {
+                    // The player thread ended without a player; a closed channel is always
+                    // ready, so drop it instead of spinning.
+                    app.player_rx = None;
+                    app.player_loading = false;
+                    app.set_status("No audio device");
                     app.refresh_needed = true;
                 }
             }
             recv(player_event_rx) -> pe => {
-                if let Ok(event) = pe {
-                    app.handle_player_event(event);
+                match pe {
+                    Ok(event) => app.handle_player_event(event),
+                    Err(_) => {
+                        // The audio thread is gone; a closed channel is always ready.
+                        app.player_event_rx = None;
+                        app.set_status("No audio device");
+                        app.refresh_needed = true;
+                    }
                 }
             }
             recv(source_event_rx) -> se => {
-                if let Ok(event) = se {
-                    app.handle_source_event(event);
+                match se {
+                    Ok(event) => app.handle_source_event(event),
+                    Err(_) => app.source_event_rx = None,
                 }
             }
             recv(event_rx) -> ev => {
@@ -361,7 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 if resize_pending && last_resize_time.elapsed() >= Duration::from_millis(100) {
                     resize_pending = false;
-                    app.generate_cover_art_protocol(); // Force reload/scale Sixel image
+                    app.rebuild_cover_protocol(); // Rescale the Sixel image; no re-decode
                     if terminal.clear().is_err() {
                         break;
                     }
@@ -405,11 +424,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let target = (current as i64)
                                 .saturating_add(offset / 1000)
                                 .max(0) as u64;
-                            app.seek(target);
+                            app.seek(clamp_to_track(&app, target));
                         }
                         MediaCommand::SetPosition(pos) => {
                             let target = (pos / 1000).max(0) as u64;
-                            app.seek(target);
+                            app.seek(clamp_to_track(&app, target));
                         }
                         // Writable MPRIS properties — set state then push back to MPRIS
                         MediaCommand::SetLoopStatus(status) => {
@@ -488,7 +507,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Save state before exit
-    app.save_state();
+    if session_ready {
+        app.save_state();
+    }
     app.config.save();
 
     // Signal MPRIS background thread to release the D-Bus name gracefully.
@@ -526,6 +547,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     Ok(())
+}
+
+/// Keep an MPRIS seek target inside the track, so it cannot skip to the next one.
+fn clamp_to_track(app: &App, target_ms: u64) -> u64 {
+    match app.player().map(|p| p.duration_ms()) {
+        Some(duration) if duration > 0 => target_ms.min(duration.saturating_sub(1000)),
+        _ => target_ms,
+    }
 }
 
 #[cfg(target_os = "linux")]

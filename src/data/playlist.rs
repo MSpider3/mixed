@@ -155,28 +155,18 @@ impl Playlist {
         self.entries.push(PlaylistEntry { id, metadata });
         self.play_order.push(new_idx);
 
-        // If shuffle is active, keep current first and shuffle the rest
+        // With shuffle on, slot the new entry at a random spot after the cursor (keeps history).
         if self.shuffle && self.play_order.len() > 1 {
-            let current_real = self.current_real_index().unwrap_or(0);
-            let mut others: Vec<usize> = (0..self.entries.len())
-                .filter(|&i| i != current_real)
-                .collect();
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as u32)
+                .map(|d| d.as_nanos() as u32)
                 .unwrap_or(12345)
-                + new_idx as u32;
+                .wrapping_add(new_idx as u32);
             let mut rng = Xorshift::new(seed);
-            if !others.is_empty() {
-                for i in (1..others.len()).rev() {
-                    let j = rng.gen_range(i + 1);
-                    others.swap(i, j);
-                }
-            }
-            let mut new_order = vec![current_real];
-            new_order.extend(others);
-            self.play_order = new_order;
-            self.current = 0;
+            self.play_order.pop();
+            let first = (self.current + 1).min(self.play_order.len());
+            let at = first + rng.gen_range(self.play_order.len() - first + 1);
+            self.play_order.insert(at, new_idx);
         }
     }
 
@@ -200,21 +190,23 @@ impl Playlist {
             }
             self.play_order = new_order;
 
-            // Restore self.current matching the playing_real
-            if let Some(real_idx) = playing_real {
-                let target_real = if real_idx >= idx {
-                    real_idx.saturating_sub(1)
-                } else {
-                    real_idx
-                };
-                if let Some(pos) = self.play_order.iter().position(|&o| o == target_real) {
-                    self.current = pos;
-                } else {
-                    self.current = 0;
+            // Keep the playing entry; if it was the one removed, stay at the same
+            // play-order position (the next track slides in).
+            self.current = match playing_real {
+                Some(real_idx) if real_idx != idx => {
+                    let target_real = if real_idx > idx {
+                        real_idx - 1
+                    } else {
+                        real_idx
+                    };
+                    self.play_order
+                        .iter()
+                        .position(|&o| o == target_real)
+                        .unwrap_or(0)
                 }
-            } else {
-                self.current = 0;
-            }
+                Some(_) => self.current,
+                None => 0,
+            };
 
             if self.current >= self.play_order.len() && !self.play_order.is_empty() {
                 self.current = self.play_order.len() - 1;
@@ -296,6 +288,28 @@ impl Playlist {
                 }
             }
         }
+    }
+
+    /// Manual "next": like `advance_track` but Repeat Track moves on like Repeat Queue.
+    pub fn skip_next(&mut self) -> bool {
+        let repeat = self.repeat;
+        if repeat == RepeatMode::Track {
+            self.repeat = RepeatMode::Queue;
+        }
+        let moved = self.advance_track();
+        self.repeat = repeat;
+        moved
+    }
+
+    /// Manual "previous": Repeat Track moves back like Repeat Queue.
+    pub fn skip_prev(&mut self) -> bool {
+        let repeat = self.repeat;
+        if repeat == RepeatMode::Track {
+            self.repeat = RepeatMode::Queue;
+        }
+        let moved = self.prev();
+        self.repeat = repeat;
+        moved
     }
 
     pub fn prev(&mut self) -> bool {
@@ -557,6 +571,59 @@ mod tests {
         playlist.repeat = RepeatMode::Track;
         assert!(playlist.can_go_next());
         assert!(playlist.can_go_previous());
+    }
+
+    #[test]
+    fn remove_playing_entry_keeps_position_not_previous() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c"] {
+            add_track(&mut p, n);
+        }
+        p.current = 1;
+        p.remove(1);
+        assert_eq!(
+            p.current_entry().unwrap().id,
+            TrackRef::Local(PathBuf::from("c"))
+        );
+        p.remove(1);
+        assert_eq!(
+            p.current_entry().unwrap().id,
+            TrackRef::Local(PathBuf::from("a"))
+        );
+    }
+
+    #[test]
+    fn shuffle_add_keeps_history_and_cursor() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c", "d"] {
+            add_track(&mut p, n);
+        }
+        p.set_shuffle(true);
+        let before = p.play_order.clone();
+        add_track(&mut p, "e");
+        assert_eq!(p.current, 0);
+        assert_eq!(p.play_order.len(), 5);
+        assert_eq!(p.play_order[0], before[0]);
+        let rest: Vec<_> = p.play_order.iter().copied().filter(|&i| i != 4).collect();
+        assert_eq!(rest, before);
+        assert!(p.play_order.contains(&4));
+    }
+
+    #[test]
+    fn skip_next_and_prev_move_under_repeat_track() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c"] {
+            add_track(&mut p, n);
+        }
+        p.repeat = RepeatMode::Track;
+        p.current = 1;
+        assert!(p.skip_next());
+        assert_eq!(p.current, 2);
+        assert!(p.skip_prev());
+        assert_eq!(p.current, 1);
+        assert_eq!(p.repeat, RepeatMode::Track);
+        assert!(p.advance_track());
+        assert_eq!(p.current, 1);
     }
 
     #[test]

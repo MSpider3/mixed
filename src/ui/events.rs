@@ -236,8 +236,11 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
                 .pending_seek
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or_else(|| app.player().map(|p| p.elapsed_ms()).unwrap_or(0));
-            let target =
-                (starting_position + 5000).min(app.player().map(|p| p.duration_ms()).unwrap_or(0));
+            let duration = app.player().map(|p| p.duration_ms()).unwrap_or(0);
+            let mut target = starting_position + 5000;
+            if duration > 0 {
+                target = target.min(duration);
+            }
             app.pending_seek = Some(std::time::Duration::from_millis(target));
             app.last_seek_input = Some(std::time::Instant::now());
             app.refresh_needed = true;
@@ -756,10 +759,24 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
                             }
                         }
                         ActivePanel::Search => {
-                            let total = app.search_results.len();
-                            if total > 0 {
-                                let target = (ratio * total as f64).round() as usize;
-                                app.search_cursor = target.min(total.saturating_sub(1));
+                            let remote = matches!(
+                                app.source,
+                                crate::app::SourceTab::Spotify | crate::app::SourceTab::YouTube
+                            );
+                            if remote {
+                                if let Some(view) = app.active_source_view_mut() {
+                                    let total = view.search_results.len();
+                                    if total > 0 {
+                                        let target = (ratio * total as f64).round() as usize;
+                                        view.search_cursor = target.min(total - 1);
+                                    }
+                                }
+                            } else {
+                                let total = app.search_results.len();
+                                if total > 0 {
+                                    let target = (ratio * total as f64).round() as usize;
+                                    app.search_cursor = target.min(total - 1);
+                                }
                             }
                         }
                         _ => {}
