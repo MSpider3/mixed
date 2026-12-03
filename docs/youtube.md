@@ -106,7 +106,7 @@ Whenever a track starts, `mixed` also finds the audio URLs of the next three You
 Details:
 
 - **Album and cover art:** the Now Playing view shows a track's album name and its cover in full size (544 pixels). Videos in a playlist have no album. Tracks queued by a version of `mixed` from before album names were added show `Unknown Album` until they are removed and added again.
-- **Formats:** only AAC (`.m4a`), MP3 and raw AAC audio is requested. WebM/Opus is not requested because the built-in decoder cannot play it.
+- **Formats:** only AAC (`.m4a`), MP3 and raw AAC audio is requested. WebM/Opus is not requested yet, although `mixed` plays Opus since 1.9.0.
 - **Seeking:** seeking anywhere is immediate: the fetching moves to the new position and fills in the rest afterwards.
 - **Prefetch:** when the current track passes 50%, the next track is downloaded in advance if it is a YouTube track.
 - **Fallback:** if `yt-dlp` cannot give a URL, `mixed` downloads the track with `yt-dlp` instead and plays the partial file while it arrives (there, seeking is limited to the part that has arrived).

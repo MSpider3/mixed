@@ -25,6 +25,18 @@ pub struct Token {
     pub access_token: String,
     /// Spotify may omit this when refreshing; the previous refresh token then stays valid.
     pub refresh_token: Option<String>,
+    /// How long the access token lives, as Spotify says.
+    pub expires_in: Option<Duration>,
+}
+
+/// The HTTP client of the sign-in requests: with a timeout, and without redirects
+/// (oauth2 requires that).
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 fn oauth_client(client_id: &str) -> Result<PkceClient, String> {
@@ -40,6 +52,7 @@ fn into_token(resp: impl TokenResponse) -> Token {
             .refresh_token()
             .map(|t| t.secret().clone())
             .filter(|t| !t.is_empty()),
+        expires_in: resp.expires_in(),
     }
 }
 
@@ -83,7 +96,7 @@ pub async fn authorize(
         .map_err(|_| "Spotify sign-in timed out waiting for the browser".to_string())??;
     drop(listener);
 
-    let http = reqwest::Client::new();
+    let http = http_client()?;
     let resp = client
         .exchange_code(AuthorizationCode::new(code))
         .set_pkce_verifier(verifier)
@@ -95,7 +108,7 @@ pub async fn authorize(
 
 /// Exchange a refresh token for a new access token.
 pub async fn refresh(client_id: &str, refresh_token: &str) -> Result<Token, String> {
-    let http = reqwest::Client::new();
+    let http = http_client()?;
     let resp = oauth_client(client_id)?
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
         .request_async(&http)

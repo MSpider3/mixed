@@ -10,6 +10,8 @@ pub struct SourceRuntime {
     request_tx: Sender<SourceRequest>,
     event_rx: Receiver<SourceEvent>,
     shutdown: Arc<AtomicBool>,
+    /// Told when the runtime thread has wound down (its child processes are killed).
+    stopped_rx: Receiver<()>,
 }
 
 impl SourceRuntime {
@@ -29,11 +31,18 @@ impl SourceRuntime {
         let yt_cookie = creds.youtube_cookie.clone();
         // Older versions signed in to the Web API with the streaming client ID.
         // Those tokens are dropped, so that the next sign-in replaces them.
-        let stored_client_id = creds.spotify_client_id.as_deref().filter(|id| {
+        let usable_id = |id: &&str| {
             !id.is_empty() && *id != crate::sources::spotify::SPOTIFY_STREAMING_CLIENT_ID
-        });
+        };
+        let stored_client_id = creds.spotify_client_id.as_deref().filter(usable_id);
+        // credentials.json wins; config.json can name a client ID too
         let sp_client_id = Some(
             stored_client_id
+                .or(config
+                    .spotify_client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(usable_id))
                 .unwrap_or(crate::sources::spotify::DEFAULT_SPOTIFY_CLIENT_ID)
                 .to_string(),
         );
@@ -65,6 +74,8 @@ impl SourceRuntime {
         let yt_cache_mb = config.yt_cache_mb;
         let yt_dlp_path = config.yt_dlp_path.clone();
         let yt_dlp_args = config.yt_dlp_args.clone();
+        let yt_quality = config.yt_audio_quality.clone();
+        let (stopped_tx, stopped_rx) = crossbeam_channel::bounded::<()>(1);
 
         // Evict stale YouTube cache at startup
         crate::sources::ytdlp::YtDlp::evict_cache(yt_cache_mb);
@@ -88,18 +99,30 @@ impl SourceRuntime {
                 };
 
                 rt.block_on(async move {
+                    // The clients start up (network) while holding their locks, so the
+                    // request loop runs at once and each request waits only for its own.
                     let yt_client = Arc::new(tokio::sync::Mutex::new(
-                        crate::sources::youtube::YouTubeClient::new(yt_cookie.as_deref()).await,
+                        crate::sources::youtube::YouTubeClient::blank(),
                     ));
+                    let yt_starting = yt_client.clone().lock_owned().await;
+                    tokio::spawn(async move {
+                        let mut yt = yt_starting;
+                        yt.start(yt_cookie.as_deref()).await;
+                    });
                     let spotify_client = Arc::new(tokio::sync::Mutex::new(
                         crate::sources::spotify::SpotifyClient::new(
                             sp_client_id,
                             sp_access,
                             sp_refresh,
-                        )
-                        .await,
+                        ),
                     ));
-                    let ytdlp = crate::sources::ytdlp::YtDlp::new(yt_dlp_path, yt_dlp_args);
+                    let sp_starting = spotify_client.clone().lock_owned().await;
+                    tokio::spawn(async move {
+                        let mut sp = sp_starting;
+                        sp.verify_saved_session().await;
+                    });
+                    let ytdlp = crate::sources::ytdlp::YtDlp::new(yt_dlp_path, yt_dlp_args)
+                        .with_quality(&yt_quality);
                     let in_flight_downloads: InFlightDownloads = Arc::default();
 
                     let mut last_spotify_refresh = std::time::Instant::now();
@@ -143,6 +166,9 @@ impl SourceRuntime {
                         });
                     }
                 });
+                // Dropping the tasks kills the yt-dlp processes they wait for
+                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                let _ = stopped_tx.send(());
             })
             .expect("Failed to spawn mixed-net-runtime thread");
 
@@ -150,6 +176,7 @@ impl SourceRuntime {
             request_tx,
             event_rx,
             shutdown,
+            stopped_rx,
         }
     }
 
@@ -170,6 +197,10 @@ impl SourceRuntime {
 impl Drop for SourceRuntime {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        // Give the thread a moment to stop its downloads before the process exits
+        let _ = self
+            .stopped_rx
+            .recv_timeout(std::time::Duration::from_secs(3));
     }
 }
 
@@ -188,6 +219,16 @@ type InFlightDownloads = Arc<std::sync::Mutex<std::collections::HashMap<String, 
 const SPOTIFY_SEARCH_PAGE_SIZE: usize = crate::sources::spotify::SEARCH_PAGE_SIZE;
 #[cfg(not(feature = "spotify"))]
 const SPOTIFY_SEARCH_PAGE_SIZE: usize = 10;
+
+/// A copy of the Spotify client with a fresh token, for requests that may take
+/// long: they run without the client's lock.
+async fn fresh_spotify(
+    client: &tokio::sync::Mutex<crate::sources::spotify::SpotifyClient>,
+) -> crate::sources::spotify::SpotifyClient {
+    let mut sp = client.lock().await;
+    sp.ensure_fresh_token().await;
+    sp.clone()
+}
 
 /// Sign in to YouTube Music with `cookie`, and keep it for the next start.
 async fn youtube_login(
@@ -223,9 +264,6 @@ async fn youtube_login(
         }
     }
 }
-
-/// The audio formats played from YouTube, in order of preference.
-const YOUTUBE_AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec^=mp4a]/bestaudio[acodec^=mp3]/bestaudio[ext=aac]";
 
 async fn handle_request(
     req: SourceRequest,
@@ -284,14 +322,18 @@ async fn handle_request(
         },
         SourceRequest::Login { source, payload } => match source {
             SourceTab::Spotify => {
-                let mut sp = spotify_client.lock().await;
+                // Signing in takes minutes: do it on a copy (it shares the tokens), so
+                // the client stays usable, and put the result back afterwards.
+                let mut sp = spotify_client.lock().await.clone();
                 let progress = |message: &str| {
                     let _ = event_tx.send(SourceEvent::LoginProgress {
                         source,
                         message: message.to_string(),
                     });
                 };
-                match sp.login(&payload, progress).await {
+                let result = sp.login(&payload, progress).await;
+                *spotify_client.lock().await = sp.clone();
+                match result {
                     Ok(user_info) => {
                         let _ = event_tx.send(SourceEvent::AuthState {
                             source,
@@ -321,7 +363,7 @@ async fn handle_request(
         SourceRequest::StreamYouTubeTrack {
             video_id,
             generation,
-        } => match ytdlp.stream_url(&video_id, YOUTUBE_AUDIO_FORMAT).await {
+        } => match ytdlp.stream_url(&video_id, &ytdlp.audio_format).await {
             Ok((url, ext)) => {
                 let _ = event_tx.send(SourceEvent::YouTubeTrackUrl { video_id, url, ext });
             }
@@ -350,7 +392,7 @@ async fn handle_request(
             // One after another: each is a yt-dlp run
             for video_id in video_ids {
                 if crate::sources::ytdlp::YtDlp::find_cached(&video_id).is_none() {
-                    let _ = ytdlp.stream_url(&video_id, YOUTUBE_AUDIO_FORMAT).await;
+                    let _ = ytdlp.stream_url(&video_id, &ytdlp.audio_format).await;
                 }
             }
         }
@@ -416,8 +458,7 @@ async fn handle_request(
             page,
         } => match source {
             SourceTab::Spotify => {
-                let mut sp = spotify_client.lock().await;
-                sp.ensure_fresh_token().await;
+                let sp = fresh_spotify(&spotify_client).await;
                 if let Err(e) = sp
                     .stream_children(&parent_id, event_tx.clone(), source)
                     .await
@@ -463,8 +504,7 @@ async fn handle_request(
             }
             match source {
                 SourceTab::Spotify => {
-                    let mut sp = spotify_client.lock().await;
-                    sp.ensure_fresh_token().await;
+                    let sp = fresh_spotify(&spotify_client).await;
                     match sp.search(&query, page).await {
                         Ok(items) => {
                             // A full page of any one result type means there may be more.
@@ -512,7 +552,14 @@ async fn handle_request(
         SourceRequest::FetchLyrics { track, query } => {
             #[cfg(any(feature = "spotify", feature = "youtube"))]
             let result = match lyrics_http() {
-                Ok(http) => crate::sources::lyrics::find(&http, &query).await,
+                Ok(http) => {
+                    crate::sources::lyrics::find(
+                        &http,
+                        &query,
+                        youtube_lyrics(&yt_client, &track, &query),
+                    )
+                    .await
+                }
                 Err(e) => Err(e),
             };
             #[cfg(not(any(feature = "spotify", feature = "youtube")))]
@@ -525,7 +572,10 @@ async fn handle_request(
         SourceRequest::SearchLyrics { track, query, text } => {
             #[cfg(any(feature = "spotify", feature = "youtube"))]
             let result = match lyrics_http() {
-                Ok(http) => crate::sources::lyrics::search(&http, &query, text.as_deref()).await,
+                Ok(http) => {
+                    let extra = youtube_lyrics(&yt_client, &track, &query);
+                    crate::sources::lyrics::search(&http, &query, text.as_deref(), extra).await
+                }
                 Err(e) => Err(e),
             };
             #[cfg(not(any(feature = "spotify", feature = "youtube")))]
@@ -567,9 +617,9 @@ async fn handle_request(
                 progress
             };
 
-            let format = YOUTUBE_AUDIO_FORMAT;
+            let format = ytdlp.audio_format.clone();
             let res = ytdlp
-                .download_audio(&video_id, format, &progress, |path| {
+                .download_audio(&video_id, &format, &progress, |path| {
                     if let Ok(mut active) = in_flight_downloads.lock() {
                         if let Some(running) = active.get_mut(&video_id) {
                             running.streamable = Some(path.clone());
@@ -609,6 +659,24 @@ async fn handle_request(
 
 #[cfg(not(any(feature = "spotify", feature = "youtube")))]
 const NO_ONLINE_LYRICS: &str = "This build has no online lyrics";
+
+/// YouTube Music's lyrics of the track, if it is a YouTube one: a lookup the
+/// lyrics services are asked beside.
+#[cfg(any(feature = "spotify", feature = "youtube"))]
+fn youtube_lyrics(
+    yt_client: &Arc<tokio::sync::Mutex<crate::sources::youtube::YouTubeClient>>,
+    track: &crate::data::track::TrackRef,
+    query: &crate::sources::LyricsQuery,
+) -> Option<crate::sources::lyrics::Lookup> {
+    let crate::data::track::TrackRef::YouTube(video_id) = track else {
+        return None;
+    };
+    let (yt_client, video_id, query) = (yt_client.clone(), video_id.clone(), query.clone());
+    Some(Box::pin(async move {
+        let found = yt_client.lock().await.lyrics(&video_id).await?;
+        Ok(found.and_then(|text| crate::sources::lyrics::youtube_candidate(&text, &query)))
+    }))
+}
 
 #[cfg(any(feature = "spotify", feature = "youtube"))]
 fn lyrics_http() -> Result<reqwest::Client, String> {

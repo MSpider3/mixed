@@ -201,12 +201,12 @@ pub struct SourceView {
     pub user_name: Option<String>,
     pub roots: Vec<BrowseItem>,
     pub flat: Vec<BrowseItem>,
-    /// Ids of containers whose children are already spliced into `flat`.
-    pub expanded: std::collections::HashSet<String>,
     /// Directory navigation stack for hierarchical browsing ("cd" / "cd ..").
     pub nav_stack: Vec<BrowseFolderState>,
     /// In-memory cache of container children: container_id -> Vec<BrowseItem>.
     pub cache: std::collections::HashMap<String, Vec<BrowseItem>>,
+    /// Containers in `cache` whose later pages have not all arrived.
+    pub partial: std::collections::HashSet<String>,
     pub cursor: usize,
     pub search_cursor: usize,
     pub loading: bool,
@@ -327,53 +327,25 @@ impl SourceView {
             self.flat = folder_rows(parent_id, &children);
             self.cursor = 0;
             self.loading = false;
-            self.expanded.insert(parent_id.to_string());
-            return;
         }
+        // Any other reply (a folder the user has left) only fills the cache
+    }
 
-        if !self.expanded.insert(parent_id.to_string()) {
-            return;
-        }
-
-        let mut found = false;
-        for list in [&mut self.flat, &mut self.search_results] {
-            if let Some(idx) = list.iter().position(|it| it.id == parent_id) {
-                found = true;
-                let depth = list[idx].depth + 1;
-                let nested = children.iter().cloned().map(|mut child| {
-                    child.depth = depth;
-                    child
-                });
-                list.splice(idx + 1..idx + 1, nested);
-            }
-        }
-        if !found {
-            self.expanded.remove(parent_id);
+    /// Note that a page of `parent_id` arrived; `has_more` is false for the last one.
+    pub fn note_page(&mut self, parent_id: &str, has_more: bool) {
+        if has_more {
+            self.partial.insert(parent_id.to_string());
+        } else {
+            self.partial.remove(parent_id);
         }
     }
 
-    /// Remove everything nested below a container. Returns false if it was not expanded.
-    pub fn collapse(&mut self, parent_id: &str) -> bool {
-        if !self.expanded.remove(parent_id) {
-            return false;
+    /// Forget the children of containers that never arrived completely (after an
+    /// error), so that opening them again fetches them again.
+    pub fn drop_partial(&mut self) {
+        for id in self.partial.drain() {
+            self.cache.remove(&id);
         }
-        for list in [&mut self.flat, &mut self.search_results] {
-            if let Some(idx) = list.iter().position(|it| it.id == parent_id) {
-                let depth = list[idx].depth;
-                let end = list[idx + 1..]
-                    .iter()
-                    .position(|it| it.depth <= depth)
-                    .map_or(list.len(), |n| idx + 1 + n);
-                for removed in list.drain(idx + 1..end) {
-                    self.expanded.remove(&removed.id);
-                }
-            }
-        }
-        self.cursor = self.cursor.min(self.flat.len().saturating_sub(1));
-        self.search_cursor = self
-            .search_cursor
-            .min(self.search_results.len().saturating_sub(1));
-        true
     }
 
     /// Append an incremental page of items to the container's cache and active flat list.
@@ -595,39 +567,17 @@ mod tests {
     }
 
     #[test]
-    fn expand_nests_children_and_collapse_removes_the_whole_subtree() {
+    fn a_late_reply_after_going_back_to_the_root_only_fills_the_cache() {
         let mut view = SourceView {
-            flat: vec![item("playlists", true), item("albums", true)],
+            roots: vec![item("a", true), item("b", true)],
+            flat: vec![item("a", true), item("b", true)],
             ..Default::default()
         };
-
-        view.expand("playlists", vec![item("p1", true), item("p2", true)]);
-        view.expand("p1", vec![item("t1", false), item("t2", false)]);
-        // The same track may appear under a second playlist
-        view.expand("p2", vec![item("t1", false)]);
-        assert_eq!(
-            ids(&view),
-            vec![
-                ("playlists", 0),
-                ("p1", 1),
-                ("t1", 2),
-                ("t2", 2),
-                ("p2", 1),
-                ("t1", 2),
-                ("albums", 0)
-            ]
-        );
-
-        // A repeated reply for an expanded container changes nothing
-        view.expand("p1", vec![item("t1", false)]);
-        assert_eq!(view.flat.len(), 7);
-
-        view.cursor = 5;
-        assert!(view.collapse("playlists"));
-        assert_eq!(ids(&view), vec![("playlists", 0), ("albums", 0)]);
-        assert!(view.expanded.is_empty(), "nested containers are forgotten");
-        assert_eq!(view.cursor, 1, "cursor is clamped into the shorter list");
-        assert!(!view.collapse("playlists"));
+        view.drill_down(&item("a", true));
+        view.navigate_up();
+        view.expand("a", vec![item("t1", false)]);
+        assert_eq!(ids(&view), vec![("a", 0), ("b", 0)]);
+        assert!(view.cache.contains_key("a"));
     }
 
     #[test]
@@ -714,10 +664,27 @@ mod tests {
     }
 
     #[test]
-    fn expand_ignores_a_parent_that_is_no_longer_listed() {
+    fn a_late_reply_is_cached_but_not_shown_in_an_open_folder() {
+        let mut view = SourceView {
+            flat: vec![item("a", true)],
+            ..Default::default()
+        };
+        view.drill_down(&item("a", true));
+        view.flat = vec![item("x", true)];
+        view.expand("x", vec![item("t1", false)]);
+        assert_eq!(view.flat.len(), 1);
+        assert!(view.cache.contains_key("x"));
+    }
+
+    #[test]
+    fn a_page_error_drops_the_partial_cache_entry() {
         let mut view = SourceView::default();
-        view.expand("gone", vec![item("t1", false)]);
-        assert!(view.flat.is_empty());
-        assert!(view.expanded.is_empty());
+        view.expand("p", vec![item("t1", false)]);
+        view.note_page("p", true);
+        view.expand("q", vec![item("t2", false)]);
+        view.note_page("q", false);
+        view.drop_partial();
+        assert!(!view.cache.contains_key("p"));
+        assert!(view.cache.contains_key("q"));
     }
 }

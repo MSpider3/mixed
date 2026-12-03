@@ -172,14 +172,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // when music is playing, then drops back to 0% CPU when paused.
     let (vis_wake_tx, vis_wake_rx) = crossbeam_channel::bounded::<()>(1);
 
-    // Create app
-    let mut app = App::new(config, media_cmd_tx, vis_wake_tx);
-
     // Try to restore previous session (deferred if player_loading; handled in select! loop)
     // Note: Actually deferred now, will load when player finishes initializing
 
-    // Before the event thread starts reading the terminal, which would eat the replies
+    // Before the event thread starts reading the terminal, which would eat the replies,
+    // and before App::new, which sets up the cover art from what it finds
     mixed::ui::theme::detect_terminal();
+
+    // Create app
+    let mut app = App::new(config, media_cmd_tx, vis_wake_tx);
 
     // SIGINT, SIGTERM and SIGHUP (terminal window closed) end the loop below, so the
     // session is saved; without it the queue of an earlier run would come back.
@@ -216,6 +217,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Frame clock for word-synced lyrics, whose fill must look smooth
+    let frame_rx = crossbeam_channel::tick(Duration::from_millis(40));
+    // Listened to only while lyrics animate, so an idle player is not woken 25 times a second
+    let no_frames = crossbeam_channel::never::<Instant>();
+
     let mut resize_pending = false;
     let mut last_resize_time = Instant::now();
 
@@ -226,6 +232,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_show_full_lyrics = app.show_full_lyrics;
     let mut last_vis_mode = app.visualizer_mode;
 
+    // Whether the saved queue was restored (or deliberately replaced): only then is the
+    // session saved on exit, so a launch with a file or an early quit keeps the old queue.
+    let mut session_ready = false;
     let never_rx = crossbeam_channel::never::<Vec<LibraryEntry>>();
     let never_player_rx = crossbeam_channel::never::<mixed::audio::player::Player>();
     let never_player_event_rx = crossbeam_channel::never::<mixed::audio::player::PlayerEvent>();
@@ -310,21 +319,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.play_current();
                         } else {
                             app.load_session();
+                            session_ready = true;
                         }
                     } else {
                         app.load_session();
+                        session_ready = true;
                     }
+                    app.refresh_needed = true;
+                } else {
+                    // The player thread ended without a player; a closed channel is always
+                    // ready, so drop it instead of spinning.
+                    app.player_rx = None;
+                    app.player_loading = false;
+                    app.set_status(mixed::app::NO_AUDIO_MSG);
                     app.refresh_needed = true;
                 }
             }
             recv(player_event_rx) -> pe => {
-                if let Ok(event) = pe {
-                    app.handle_player_event(event);
+                match pe {
+                    Ok(event) => app.handle_player_event(event),
+                    Err(_) => {
+                        // The audio thread is gone; a closed channel is always ready.
+                        app.player_event_rx = None;
+                        app.set_status(mixed::app::NO_AUDIO_MSG);
+                        app.refresh_needed = true;
+                    }
                 }
             }
             recv(source_event_rx) -> se => {
-                if let Ok(event) = se {
-                    app.handle_source_event(event);
+                match se {
+                    Ok(event) => app.handle_source_event(event),
+                    Err(_) => app.source_event_rx = None,
                 }
             }
             recv(event_rx) -> ev => {
@@ -361,12 +386,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 if resize_pending && last_resize_time.elapsed() >= Duration::from_millis(100) {
                     resize_pending = false;
-                    app.generate_cover_art_protocol(); // Force reload/scale Sixel image
+                    app.rebuild_cover_protocol(); // Rescale the Sixel image; no re-decode
                     if terminal.clear().is_err() {
                         break;
                     }
                     app.refresh_needed = true;
                 }
+            }
+            recv(if app.lyrics_animating() { &frame_rx } else { &no_frames }) -> _ => {
+                app.refresh_needed = true;
             }
             // Visualizer wake-up: the FFT thread fires this after each spectrum frame
             // (~34 ms). When music is playing this gives the UI ~30 fps for smooth bars;
@@ -405,11 +433,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let target = (current as i64)
                                 .saturating_add(offset / 1000)
                                 .max(0) as u64;
-                            app.seek(target);
+                            app.seek(clamp_to_track(&app, target));
                         }
                         MediaCommand::SetPosition(pos) => {
                             let target = (pos / 1000).max(0) as u64;
-                            app.seek(target);
+                            app.seek(clamp_to_track(&app, target));
                         }
                         // Writable MPRIS properties — set state then push back to MPRIS
                         MediaCommand::SetLoopStatus(status) => {
@@ -488,7 +516,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Save state before exit
-    app.save_state();
+    if session_ready {
+        app.save_state();
+    }
     app.config.save();
 
     // Signal MPRIS background thread to release the D-Bus name gracefully.
@@ -526,6 +556,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     Ok(())
+}
+
+/// Keep an MPRIS seek target inside the track, so it cannot skip to the next one.
+fn clamp_to_track(app: &App, target_ms: u64) -> u64 {
+    match app.player().map(|p| p.duration_ms()) {
+        Some(duration) if duration > 0 => target_ms.min(duration.saturating_sub(1000)),
+        _ => target_ms,
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -9,12 +9,18 @@ For every track that starts playing, the first of these that has lyrics is used:
 1. Lyrics `mixed` saved earlier for the track.
 2. Local files only: a `.lrc` file with the same name next to the song (`Song.mp3` and `Song.lrc`), then the lyrics embedded in the song's tags.
 3. Spotify tracks only: Spotify's own lyrics.
-4. [Karalyr](https://www.karalyr.com), which has word-by-word synced lyrics for a small number of songs.
-5. [LRCLIB](https://lrclib.net), which has line-synced or plain lyrics for most songs.
-6. [Better Lyrics](https://betterlyrics.org)' community database (Unison), with word-synced lyrics for some songs. Better Lyrics' main lyrics service needs a check in a web browser, so `mixed` cannot use it.
-7. [LyricsPlus](https://github.com/ibratabian17/lyricsplus), which collects lyrics from Apple Music, Musixmatch, QQ Music and others, often word-synced. Its public server is run by one person and may be slow or busy.
+4. Otherwise these services are all asked at the same time, and the best match is used: lyrics whose length fits the track, word-synced before line-synced before plain text, then the closest length.
+   - [Karalyr](https://www.karalyr.com), which has word-by-word synced lyrics for a small number of songs.
+   - [LRCLIB](https://lrclib.net), which has line-synced or plain lyrics for most songs.
+   - [Better Lyrics](https://betterlyrics.org): its community database (Unison) and its copy of Apple Music's lyrics, often word-synced.
+   - [LyricsPlus](https://github.com/ibratabian17/lyricsplus), which collects lyrics from Apple Music and QQ Music, often word-synced. Its public servers are run by volunteers and may be slow or busy.
+   - KuGou, with line-synced lyrics for many songs, including Chinese, Japanese and Korean ones.
+   - Genius, plain text only.
+   - YouTube tracks only: YouTube Music's own lyrics, plain text.
 
-Steps 3 to 7 send the track's title, artist, album and length to that service. Synced lyrics are preferred; plain text is shown when nothing synced exists. Lyrics found online are saved, so each track is looked up once.
+Step 4 sends the track's title, artist, album and length to those services (Spotify's lyrics go through your Spotify session). Lyrics found online are saved, so each track is looked up once.
+
+Some services hide swear words (`f***`). When Genius has the song, each hidden word is filled in from it, found by the words around it; if Genius is unclear about a word, the mask is kept.
 
 ## Where lyrics are saved
 

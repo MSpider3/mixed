@@ -91,7 +91,7 @@ pub struct App {
     pub library_loading: bool,
     pub library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryEntry>>>,
     pub local_nav_stack: Vec<(std::path::PathBuf, String, usize)>,
-    pub pending_container_enqueue: Option<(String, bool)>,
+    pub pending_container_enqueue: Option<(SourceTab, String, bool)>,
 
     // -- UI State --
     pub active_panel: ActivePanel,
@@ -130,6 +130,12 @@ pub struct App {
     pub current_lyrics: Option<LyricsData>,
     /// Plain (unsynced) lyrics of the playing track; `current_lyrics` holds synced ones.
     pub current_plain_lyrics: Option<Vec<String>>,
+    /// Provider the playing track's lyrics came from, when known.
+    pub lyrics_source: Option<String>,
+    /// Shift of the lyrics timing for the playing track in ms (positive: lyrics later).
+    pub lyrics_offset_ms: i64,
+    /// Last player position seen by the lyrics and when, to move smoothly between updates.
+    lyrics_clock: std::cell::Cell<Option<(u64, std::time::Instant)>>,
     /// True while the playing track's lyrics are being looked up online.
     pub lyrics_searching: bool,
     /// The list of other lyrics for the playing track, while it is open.
@@ -153,6 +159,8 @@ pub struct App {
     pub status_msg: Option<String>,
     pub status_msg_at: Option<std::time::Instant>,
     pub stopped: bool,
+    /// Pause pressed while a track was still loading; applied once it is loaded.
+    pending_pause: bool,
     pub pending_seek: Option<std::time::Duration>,
     pub last_seek_input: Option<std::time::Instant>,
 
@@ -162,6 +170,10 @@ pub struct App {
     // -- Image Picker --
     pub picker: Option<ratatui_image::picker::Picker>,
     pub current_cover_protocol: Option<ratatui_image::protocol::StatefulProtocol>,
+    /// Decoded cover of the current track, kept to rebuild the protocol on resize.
+    pub cover_image: Option<image::DynamicImage>,
+    cover_rx: Option<crossbeam_channel::Receiver<CoverResult>>,
+    cover_generation: u64,
     /// Last /tmp cover art PNG path — tracked for cleanup on track change.
     pub last_cover_tmp_path: Option<String>,
 
@@ -240,10 +252,13 @@ impl App {
     ) -> Self {
         let awaiting = config.music_dir.is_none();
 
-        // Initialize ratatui-image picker
-        let picker = ratatui_image::picker::Picker::from_query_stdio()
-            .ok()
-            .or_else(|| Some(ratatui_image::picker::Picker::from_fontsize((8, 16))));
+        // Cover art: what `theme::detect_terminal` found, or halfblocks with a typical cell
+        let (protocol, cell) = crate::ui::theme::image_support();
+        let mut picker = ratatui_image::picker::Picker::from_fontsize(cell.unwrap_or((8, 16)));
+        if let Some(protocol) = protocol {
+            picker.set_protocol_type(protocol);
+        }
+        let picker = Some(picker);
 
         let visualizer_bars = Arc::new(RwLock::new(vec![0.0f32; 32]));
 
@@ -278,6 +293,7 @@ impl App {
             refresh_needed: true,
             terminal_focused: true,
             player_loading: true,
+            pending_pause: false,
             player_rx: Some(player_rx),
             player_event_rx: None,
             load_generation: 0,
@@ -294,6 +310,9 @@ impl App {
             audio_summary: None,
             current_lyrics: None,
             current_plain_lyrics: None,
+            lyrics_source: None,
+            lyrics_offset_ms: 0,
+            lyrics_clock: std::cell::Cell::new(None),
             lyrics_searching: false,
             lyrics_picker: None,
             now_playing_meta: None,
@@ -314,6 +333,9 @@ impl App {
             fuzzy_matcher: fuzzy_matcher::skim::SkimMatcherV2::default(),
             picker,
             current_cover_protocol: None,
+            cover_image: None,
+            cover_rx: None,
+            cover_generation: 0,
             last_cover_tmp_path: None,
             source: SourceTab::Local,
             source_memory: [
@@ -376,6 +398,9 @@ impl App {
         if let Err(e) = crate::config::credentials::Credentials::load_result() {
             app.set_status(e);
         }
+        if app.config.recovered_from_bad_file {
+            app.set_status("config.json had an error; saved as config.json.bad, using defaults");
+        }
 
         app
     }
@@ -387,6 +412,20 @@ impl App {
         self.refresh_needed = true;
     }
 
+    /// True once audio start-up has finished without a player.
+    pub fn audio_missing(&self) -> bool {
+        self.player.is_none() && !self.player_loading
+    }
+
+    /// Show the "No audio device" message when there is no player; true if shown.
+    fn warn_if_no_audio(&mut self) -> bool {
+        let missing = self.audio_missing();
+        if missing {
+            self.set_status(NO_AUDIO_MSG);
+        }
+        missing
+    }
+
     pub fn player(&self) -> Option<&Player> {
         self.player.as_ref()
     }
@@ -396,6 +435,9 @@ impl App {
     }
 
     pub fn display_elapsed_ms(&self) -> u64 {
+        if self.stopped {
+            return 0;
+        }
         let elapsed = if let Some(seek) = self.pending_seek {
             seek.as_millis() as u64
         } else {
@@ -423,6 +465,43 @@ impl App {
         }
     }
 
+    /// Position for the lyrics at draw time: the player's, moved on by the time since
+    /// it was last updated (the audio thread updates it only every few tens of ms),
+    /// minus the track's lyrics offset.
+    pub fn lyrics_time_secs(&self) -> f64 {
+        let ms = self.display_elapsed_ms();
+        let running = self.pending_seek.is_none()
+            && self
+                .player()
+                .is_some_and(|p| p.is_playing() && !p.is_paused());
+        let now = std::time::Instant::now();
+        let (anchor_ms, since) = match self.lyrics_clock.get() {
+            Some((a, at)) if a == ms => (a, at),
+            _ => (ms, now),
+        };
+        self.lyrics_clock.set(Some((anchor_ms, since)));
+        let moved = if running {
+            now.duration_since(since)
+                .min(std::time::Duration::from_millis(100))
+        } else {
+            std::time::Duration::ZERO
+        };
+        ms as f64 / 1000.0 + moved.as_secs_f64() - self.lyrics_offset_ms as f64 / 1000.0
+    }
+
+    /// True while the visible lyrics move with the music and need frequent redraws.
+    pub fn lyrics_animating(&self) -> bool {
+        self.active_panel == ActivePanel::NowPlaying
+            && self.lyrics_picker.is_none()
+            && self
+                .current_lyrics
+                .as_ref()
+                .is_some_and(|l| l.has_word_timestamps())
+            && self
+                .player()
+                .is_some_and(|p| p.is_playing() && !p.is_paused())
+    }
+
     pub fn finalize_player_init(&mut self, mut player: Player) {
         player.set_volume(self.config.volume);
 
@@ -440,18 +519,24 @@ impl App {
 
             std::thread::spawn(move || {
                 let mut engine = VisualizerEngine::new(2048, 32);
-                static SILENCE: [f32; 2048] = [0.0f32; 2048];
                 // Pre-allocated scratch buffer reused every frame — eliminates the
                 // 8 KB Vec<f32> heap allocation that read_latest() previously caused
                 // ~30 times per second. (Item 9)
                 let mut sample_scratch = vec![0.0f32; 2048];
+                let mut idle = false;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(34));
+                    // Idle (not playing, bars at rest): poll slowly and leave the UI asleep.
+                    let nap = if idle { 150 } else { 34 };
+                    std::thread::sleep(std::time::Duration::from_millis(nap));
 
                     let playing = is_playing.load(Ordering::Acquire);
                     let paused = is_paused.load(Ordering::Acquire);
+                    let active = playing && !paused;
+                    if idle && !active {
+                        continue;
+                    }
 
-                    if playing && !paused {
+                    if active {
                         if let Ok(buf) = sample_buffer.lock() {
                             buf.read_latest_into(&mut sample_scratch);
                             let sr = buf.sample_rate;
@@ -459,9 +544,10 @@ impl App {
                             engine.process(&sample_scratch, sr);
                         }
                     } else {
-                        // Decay the visualizer bars by feeding silence.
-                        engine.process(&SILENCE, 44100);
+                        // Fall to rest; `decay` reaches exactly zero, unlike silence input.
+                        engine.decay();
                     }
+                    idle = !active && engine.bars.iter().all(|&b| b == 0.0);
 
                     // Publish the new bar data. try_write() is non-blocking:
                     // if the render loop currently holds a read lock (i.e., is
@@ -504,6 +590,11 @@ impl App {
                 if generation == self.load_generation {
                     self.buffering = false;
                     self.consecutive_failures = 0;
+                    if std::mem::take(&mut self.pending_pause) {
+                        if let Some(p) = self.player.as_mut() {
+                            p.pause();
+                        }
+                    }
                     self.refresh_needed = true;
                 }
             }
@@ -674,6 +765,9 @@ impl App {
         if let Some(player) = self.player.as_mut() {
             let _ = player.load_with_pos_and_duration(input, None, duration_ms);
             self.load_generation = player.generation;
+            if std::mem::take(&mut self.pending_pause) {
+                player.pause();
+            }
         }
         self.load_lyrics_for_current();
         self.generate_cover_art_protocol();
@@ -710,7 +804,6 @@ impl App {
                 if let Some(view) = self.source_view_mut(source) {
                     view.roots = items.clone();
                     view.flat = items;
-                    view.expanded.clear();
                     view.nav_stack.clear();
                     view.cursor = 0;
                     view.loading = false;
@@ -730,10 +823,13 @@ impl App {
                     } else {
                         view.append_page(&parent_id, items.clone());
                     }
+                    view.note_page(&parent_id, has_more);
                     view.loading = false;
                 }
-                if let Some((pending_id, play_now)) = self.pending_container_enqueue.clone() {
-                    if pending_id == parent_id {
+                if let Some((pending_source, pending_id, play_now)) =
+                    self.pending_container_enqueue.clone()
+                {
+                    if pending_source == source && pending_id == parent_id {
                         let tracks: Vec<(TrackRef, TrackMetadata)> = items
                             .into_iter()
                             .filter_map(crate::sources::BrowseItem::queue_entry)
@@ -763,10 +859,6 @@ impl App {
                             view.search_all = items;
                             view.search_results.clear();
                             view.arrange_search();
-                            // Expansions inside the replaced results no longer exist
-                            let flat = &view.flat;
-                            view.expanded
-                                .retain(|id| flat.iter().any(|it| &it.id == id));
                         } else {
                             view.search_all.extend(items);
                             view.arrange_search();
@@ -865,6 +957,15 @@ impl App {
                 if let Some(view) = self.source_view_mut(source) {
                     view.loading = false;
                     view.error = Some(error.clone());
+                    view.drop_partial();
+                }
+                // The pending enqueue's remaining pages will not arrive
+                if self
+                    .pending_container_enqueue
+                    .as_ref()
+                    .is_some_and(|(pending_source, ..)| *pending_source == source)
+                {
+                    self.pending_container_enqueue = None;
                 }
                 self.set_status(format!("Remote error: {}", error));
                 self.refresh_needed = true;
@@ -882,11 +983,16 @@ impl App {
         self.library_rx = Some(library_rx);
         let dir = dir.to_string();
         let strip = self.config.strip_track_numbers;
+        let previous = self.library.clone();
         std::thread::spawn(move || {
             let path = Path::new(&dir);
             if path.is_dir() {
-                let lib = library::scan_library(path, strip);
-                let _ = library_tx.send(lib);
+                let lib = library::scan_library(path, strip, &previous);
+                // Nothing changed: drop the sender without sending, so the UI keeps
+                // its library and the cache file is not rewritten.
+                if previous.is_empty() || !library::same_library(&lib, &previous) {
+                    let _ = library_tx.send(lib);
+                }
             }
         });
     }
@@ -979,9 +1085,10 @@ impl App {
     /// Rebuild only the UI-visible flat library (respects current directory level and
     /// the current playlist's enqueue state).
     pub fn rebuild_flat_library_view(&mut self) {
-        let entries = self.current_local_entries().to_vec();
-        self.flat_library = entries
-            .into_iter()
+        self.flat_library = self
+            .current_local_entries()
+            .iter()
+            .cloned()
             .map(|entry| {
                 let enqueued = entry.all_tracks_enqueued(&self.playlist.entry_ids);
                 let (tracks, duration_secs) = entry.totals();
@@ -1033,18 +1140,18 @@ impl App {
 
     /// Load a saved session, restoring the queue and seeking to saved position.
     pub fn load_session(&mut self) {
-        if let Some(state) = session::load_session() {
-            // Rebuild playlist from saved entries if present, else fallback to legacy paths
-            // Where the saved current track lands once missing files are left out
-            let mut current = state.current_index;
+        if let Some(mut state) = session::load_session() {
+            // Rebuild playlist from saved entries if present, else fallback to legacy paths.
+            // `new_index[old]` is where a saved entry landed once missing files are left out.
+            let mut new_index: Vec<Option<usize>> = Vec::new();
             if !state.queue.is_empty() {
-                for (index, entry) in state.queue.into_iter().enumerate() {
-                    if index == state.current_index {
-                        current = self.playlist.len();
-                    }
+                for entry in std::mem::take(&mut state.queue) {
                     // Remote tracks are restored without network calls
                     if entry.id.local_path().is_none_or(|path| path.exists()) {
+                        new_index.push(Some(self.playlist.len()));
                         self.playlist.add(entry.id, entry.metadata);
+                    } else {
+                        new_index.push(None);
                     }
                 }
             } else {
@@ -1052,18 +1159,49 @@ impl App {
                 let items: Vec<_> = state
                     .playlist_paths
                     .par_iter()
-                    .filter(|p| p.exists())
-                    .map(|p| (p.clone(), metadata::read_metadata(p)))
+                    .map(|p| p.exists().then(|| (p.clone(), metadata::read_metadata(p))))
                     .collect();
-                for (path, meta) in items {
-                    self.playlist.add(path, meta);
+                for item in items {
+                    match item {
+                        Some((path, meta)) => {
+                            new_index.push(Some(self.playlist.len()));
+                            self.playlist.add(path, meta);
+                        }
+                        None => new_index.push(None),
+                    }
                 }
             }
 
+            let current = new_index.get(state.current_index).copied().flatten();
+            if current.is_none() {
+                // The saved track is gone: start at the top, paused, from the beginning
+                state.position_ms = 0;
+                state.was_playing = false;
+            }
+
             if !self.playlist.is_empty() {
-                self.playlist.current = current.min(self.playlist.len() - 1);
+                let current = current.unwrap_or(0).min(self.playlist.len() - 1);
                 self.playlist.repeat = state.repeat_mode;
-                self.playlist.set_shuffle(state.shuffle);
+                let order: Vec<usize> = state
+                    .play_order
+                    .iter()
+                    .filter_map(|&old| new_index.get(old).copied().flatten())
+                    .collect();
+                let mut seen = vec![false; self.playlist.len()];
+                let valid_order = order.len() == self.playlist.len()
+                    && order
+                        .iter()
+                        .all(|&i| !std::mem::replace(&mut seen[i], true));
+                if valid_order {
+                    // Keeps "play next" and the shuffle order across restarts
+                    self.playlist.shuffle = state.shuffle;
+                    self.playlist.current = order.iter().position(|&i| i == current).unwrap_or(0);
+                    self.playlist.play_order = order;
+                    *self.playlist.cached_visual_items.borrow_mut() = None;
+                } else {
+                    self.playlist.current = current;
+                    self.playlist.set_shuffle(state.shuffle);
+                }
                 if let Some(p) = self.player.as_mut() {
                     p.set_volume(state.volume)
                 };
@@ -1135,6 +1273,7 @@ impl App {
             queue: self.playlist.entries.clone(),
             playlist_paths: self.playlist.paths(),
             current_index: self.playlist.current_real_index().unwrap_or(0),
+            play_order: self.playlist.play_order.clone(),
             position_ms: self.player().map(|p| p.elapsed_ms()).unwrap_or(0),
             was_playing: self.player().map(|p| p.is_playing()).unwrap_or(false),
             volume: self.player().map(|p| p.volume()).unwrap_or(100),
@@ -1156,111 +1295,111 @@ impl App {
         };
     }
 
+    /// Start loading the cover of the current track. Decoding and the PNG save run on a
+    /// worker thread; `poll_cover` installs the result.
     pub fn generate_cover_art_protocol(&mut self) {
-        // Clean up the previous cover art cache file
-        if let Some(old_path) = self.last_cover_tmp_path.take() {
-            let _ = std::fs::remove_file(&old_path);
-        }
         self.current_cover_protocol = None;
-        let mut extracted_art_path = String::new();
+        self.cover_image = None;
+        self.cover_generation = self.cover_generation.wrapping_add(1);
+        let generation = self.cover_generation;
 
-        // Resolve the path of the currently playing track.
-        // Cover art is NOT stored in TrackMetadata (stripped at scan-time to save RAM).
-        // We read it lazily here — once per track change — via a targeted lofty probe.
-        let track_path = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.id.local_path().map(|p| p.to_path_buf()));
-        let title_key = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.metadata.title.clone())
+        let Some(entry) = self.playlist.current_entry() else {
+            self.cover_rx = None;
+            self.push_cover_art_url(String::new());
+            return;
+        };
+        let local = entry.id.local_path().map(|p| p.to_path_buf());
+        let title_key = entry
+            .metadata
+            .title
+            .clone()
             .unwrap_or_else(|| "unknown".to_string());
+        let remote_url = entry
+            .metadata
+            .cover_url
+            .as_deref()
+            .map(crate::sources::youtube::full_size_cover);
 
-        if let Some(path) = track_path {
-            if let Some(cover_bytes) = metadata::read_cover_art(&path) {
-                let reader = image::ImageReader::new(std::io::Cursor::new(&cover_bytes));
-                let dyn_img = reader.with_guessed_format().ok().and_then(|mut r| {
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    r.limits(limits);
-                    r.decode().ok()
-                });
-
-                if let Some(dyn_img) = dyn_img {
-                    // Resolve XDG/platform cache directory for cover art files
-                    let cache_dir = directories::ProjectDirs::from("", "", "mixed")
-                        .map(|p| p.cache_dir().to_path_buf())
-                        .unwrap_or_else(|| {
-                            let user =
-                                std::env::var("USER").unwrap_or_else(|_| "default".to_string());
-                            let dir = std::env::temp_dir().join(format!("mixed-{}", user));
-                            let _ = std::fs::create_dir_all(&dir);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &dir,
-                                    std::fs::Permissions::from_mode(0o700),
-                                );
-                            }
-                            dir
-                        });
-                    let _ = std::fs::create_dir_all(&cache_dir);
-
-                    let cover_input = format!("{}:{}", path.display(), title_key);
-                    let cover_hash = crate::utils::hash::fnv1a_hex(&cover_input);
-                    let tmp_path = cache_dir.join(format!("mixed_cover_{}.png", cover_hash));
-
-                    // Save BEFORE moving dyn_img into the protocol (move drops pixel buffer)
-                    if dyn_img.save(&tmp_path).is_ok() {
-                        extracted_art_path = format!("file://{}", tmp_path.display());
-                        self.last_cover_tmp_path = Some(tmp_path.to_string_lossy().into_owned());
-                    }
-
-                    // Move dyn_img (no clone) — pixel buffer freed after protocol creation
-                    if let Some(ref picker) = self.picker {
-                        self.current_cover_protocol = Some(picker.new_resize_protocol(dyn_img));
-                    }
-                }
-            }
-        } else if let Some(cover_url) = self
-            .playlist
-            .current_entry()
-            .and_then(|e| e.metadata.cover_url.as_deref())
-            .map(crate::sources::youtube::full_size_cover)
-        {
-            let cover_hash = crate::utils::hash::fnv1a_hex(&cover_url);
-            let cache_dir = directories::ProjectDirs::from("", "", "mixed")
-                .map(|p| p.cache_dir().to_path_buf())
-                .unwrap_or_else(std::env::temp_dir)
-                .join("covers");
-            let cached_path = cache_dir.join(format!("{}.jpg", cover_hash));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if let Some(path) = local {
+            self.cover_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(load_local_cover(generation, &path, &title_key));
+            });
+        } else if let Some(cover_url) = remote_url {
+            let cached_path = remote_cover_cache_path(&cover_url);
             if cached_path.exists() {
-                if let Ok(dyn_img) = image::open(&cached_path) {
-                    extracted_art_path = format!("file://{}", cached_path.display());
-                    if let Some(ref picker) = self.picker {
-                        self.current_cover_protocol = Some(picker.new_resize_protocol(dyn_img));
-                    }
+                self.cover_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let image = image::open(&cached_path).ok();
+                    let _ = tx.send(CoverResult {
+                        generation,
+                        art_path: image.is_some().then_some(cached_path),
+                        image,
+                        is_temp: false,
+                    });
+                });
+            } else {
+                self.cover_rx = None;
+                self.push_cover_art_url(String::new());
+                if let Some(ref rt) = self.source_runtime {
+                    let _ = rt.send(crate::sources::SourceRequest::FetchCover { url: cover_url });
                 }
-            } else if let Some(ref rt) = self.source_runtime {
-                let _ = rt.send(crate::sources::SourceRequest::FetchCover { url: cover_url });
             }
-        }
-
-        // Push updated art URL to MPRIS (Linux only)
-        #[cfg(target_os = "linux")]
-        if let Some(ref state) = self.mpris_state {
-            if let Ok(mut meta) = state.metadata.write() {
-                meta.art_url = extracted_art_path;
-            }
-            self.trigger_mpris_update();
+        } else {
+            self.cover_rx = None;
+            self.push_cover_art_url(String::new());
         }
     }
 
+    /// Install a finished cover load (called every tick).
+    fn poll_cover(&mut self) {
+        let Some(result) = self.cover_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.cover_rx = None;
+        if result.generation != self.cover_generation {
+            return;
+        }
+        // A new temp cover replaces (and cleans up) the previous one
+        let new_temp = result.is_temp.then(|| result.art_path.clone()).flatten();
+        if let Some(old) = self.last_cover_tmp_path.take() {
+            if new_temp.as_deref().map(|p| p.to_string_lossy()) != Some(old.as_str().into()) {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+        self.last_cover_tmp_path = new_temp.map(|p| p.to_string_lossy().into_owned());
+        self.cover_image = result.image;
+        self.rebuild_cover_protocol();
+        self.push_cover_art_url(result.art_path.map(|p| file_url(&p)).unwrap_or_default());
+        self.refresh_needed = true;
+    }
+
+    /// Rebuild the render protocol from the decoded cover (e.g. after a resize).
+    pub fn rebuild_cover_protocol(&mut self) {
+        self.current_cover_protocol = match (&self.picker, &self.cover_image) {
+            (Some(picker), Some(img)) => Some(picker.new_resize_protocol(img.clone())),
+            _ => None,
+        };
+    }
+
+    /// Push the cover's URL to MPRIS (Linux only).
+    fn push_cover_art_url(&mut self, art_url: String) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref state) = self.mpris_state {
+            if let Ok(mut meta) = state.metadata.write() {
+                meta.art_url = art_url;
+            }
+            self.trigger_mpris_update();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = art_url;
+    }
+
     pub fn play_current(&mut self) {
+        self.warn_if_no_audio();
         self.stopped = false;
+        self.pending_pause = false;
         self.prefetched_video_id = None;
         self.prefetched_spotify_uri = None;
         self.streaming = None;
@@ -1346,9 +1485,7 @@ impl App {
                     self.set_now_playing_meta();
                     self.queue_cursor = self.playlist.current_real_index().unwrap_or(0);
                     if !self.spotify_view.connected {
-                        if let Some(player) = self.player.as_mut() {
-                            player.stop();
-                        }
+                        self.stop();
                         self.buffering = false;
                         self.set_status(
                             "Spotify not connected. Switch to Spotify (Ctrl+2/Alt+2) to log in.",
@@ -1388,6 +1525,7 @@ impl App {
                     self.push_mpris_playback();
 
                     if let Some(cached_path) = crate::sources::ytdlp::YtDlp::find_cached(&vid) {
+                        crate::sources::ytdlp::YtDlp::mark_played(&cached_path);
                         self.load_youtube_audio(crate::audio::player::PlayInput::File(cached_path));
                     } else {
                         self.buffering = true;
@@ -1434,6 +1572,7 @@ impl App {
             return;
         }
         self.stopped = false;
+        self.pending_pause = false;
         if let Some(p) = self.player.as_mut() {
             p.play()
         };
@@ -1442,6 +1581,7 @@ impl App {
     }
 
     pub fn pause(&mut self) {
+        self.pending_pause = self.buffering;
         if let Some(p) = self.player.as_mut() {
             p.pause()
         };
@@ -1460,6 +1600,7 @@ impl App {
     }
 
     pub fn volume_up(&mut self) {
+        self.warn_if_no_audio();
         if let Some(p) = self.player.as_mut() {
             p.volume_up()
         };
@@ -1468,6 +1609,7 @@ impl App {
     }
 
     pub fn volume_down(&mut self) {
+        self.warn_if_no_audio();
         if let Some(p) = self.player.as_mut() {
             p.volume_down()
         };
@@ -1504,8 +1646,12 @@ impl App {
     }
 
     pub fn toggle_pause(&mut self) {
+        self.warn_if_no_audio();
         if self.restart_if_stopped() {
             return;
+        }
+        if self.buffering {
+            self.pending_pause = !self.pending_pause;
         }
         if let Some(p) = self.player.as_mut() {
             let was_paused = p.is_paused();
@@ -1525,7 +1671,12 @@ impl App {
             self.set_status("This is the last track of the queue");
             return;
         }
-        self.next_track();
+        if self.playlist.is_empty() || !self.playlist.skip_next() {
+            self.next_track();
+            return;
+        }
+        self.play_current();
+        self.refresh_needed = true;
     }
 
     pub fn next_track(&mut self) {
@@ -1552,12 +1703,14 @@ impl App {
             return;
         }
         // If track has been playing for more than 3 seconds, restart current track
-        if self.display_elapsed_secs() > 3.0 {
+        // (not when stopped/finished or the length is unknown: elapsed is meaningless).
+        let duration_known = self.player().is_some_and(|p| p.duration_ms() > 0);
+        if !self.stopped && duration_known && self.display_elapsed_secs() > 3.0 {
             self.seek_to_ratio(0.0);
             self.refresh_needed = true;
             return;
         }
-        self.playlist.prev();
+        self.playlist.skip_prev();
         self.play_current();
         self.refresh_needed = true;
     }
@@ -1670,6 +1823,7 @@ impl App {
 
     /// Tick update — called every 250 ms (progress bar + auto-advance).
     pub fn tick(&mut self) {
+        self.poll_cover();
         // Read player state once per tick into locals — avoids calling self.player()
         // 4–6 times with redundant atomic loads and Option unwraps. (Item 4)
         let (is_playing, is_paused) = self
@@ -1711,11 +1865,11 @@ impl App {
             if let Some(next_entry) = self.playlist.peek_next_entry() {
                 match next_entry.id {
                     TrackRef::YouTube(ref next_vid) => {
-                        if self.prefetched_video_id.as_deref() != Some(next_vid.as_str())
-                            && crate::sources::ytdlp::YtDlp::find_cached(next_vid).is_none()
-                        {
+                        if self.prefetched_video_id.as_deref() != Some(next_vid.as_str()) {
                             self.prefetched_video_id = Some(next_vid.clone());
-                            if let Some(ref runtime) = self.source_runtime {
+                            if crate::sources::ytdlp::YtDlp::find_cached(next_vid).is_some() {
+                                // already cached: nothing to download
+                            } else if let Some(ref runtime) = self.source_runtime {
                                 let _ = runtime.send(
                                     crate::sources::SourceRequest::DownloadYouTubeTrack {
                                         video_id: next_vid.clone(),
@@ -1757,7 +1911,8 @@ impl App {
 
         // Auto-dismiss status message after 3 seconds (B1/Q1)
         if let Some(at) = self.status_msg_at {
-            if at.elapsed().as_secs() >= 3 {
+            let sticky = self.audio_missing() && self.status_msg.as_deref() == Some(NO_AUDIO_MSG);
+            if at.elapsed().as_secs() >= 3 && !sticky {
                 self.status_msg = None;
                 self.status_msg_at = None;
                 self.refresh_needed = true;
@@ -1780,7 +1935,7 @@ impl App {
                         if let Some(entry) = self.playlist.current_entry() {
                             let (url, id_suffix) = match &entry.id {
                                 TrackRef::Local(p) => {
-                                    let u = format!("file://{}", p.display());
+                                    let u = file_url(p);
                                     use std::hash::{Hash, Hasher};
                                     let mut hasher =
                                         std::collections::hash_map::DefaultHasher::new();
@@ -1910,7 +2065,17 @@ impl App {
         let was_empty = self.playlist.is_empty();
         let old_len = self.playlist.len();
 
-        if all_enqueued {
+        if all_enqueued && play_now {
+            // Play now never dequeues: jump to the first of these tracks.
+            let first = &tracks[0].0;
+            if let Some(real) = self.playlist.entries.iter().position(|e| &e.id == first) {
+                if let Some(pos) = self.playlist.play_order.iter().position(|&o| o == real) {
+                    self.playlist.current = pos;
+                    self.play_current();
+                    self.active_panel = ActivePanel::NowPlaying;
+                }
+            }
+        } else if all_enqueued {
             // Dequeue: remove all matching tracks from the playlist
             let remove_set: std::collections::HashSet<_> =
                 tracks.iter().map(|(id, _)| id.clone()).collect();
@@ -2211,7 +2376,7 @@ impl App {
                     });
                 } else {
                     self.set_status(format!("Loading tracks for {}...", item.title));
-                    self.pending_container_enqueue = Some((item.id.clone(), play_now));
+                    self.pending_container_enqueue = Some((self.source, item.id.clone(), play_now));
                     if let Some(ref rt) = self.source_runtime {
                         let _ = rt.send(crate::sources::SourceRequest::FetchChildren {
                             source: self.source,
@@ -2539,9 +2704,43 @@ fn open_browser_url(url: String) {
     });
 }
 
+/// Status shown while no audio device is available.
+pub const NO_AUDIO_MSG: &str = "No audio device";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> App {
+        let (mpris_tx, _mpris_rx) = crossbeam_channel::bounded(8);
+        let (vis_tx, _vis_rx) = crossbeam_channel::bounded(1);
+        App::new(AppConfig::default(), mpris_tx, vis_tx)
+    }
+
+    fn tracks(names: &[&str]) -> Vec<(TrackRef, TrackMetadata)> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    TrackRef::Local(std::path::PathBuf::from(n)),
+                    TrackMetadata::default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn play_now_on_a_queued_track_keeps_it_and_jumps_to_it() {
+        let mut app = test_app();
+        let all = tracks(&["a.mp3", "b.mp3", "c.mp3"]);
+        app.toggle_enqueue_tracks(&all, false);
+        app.toggle_enqueue_tracks(&all[2..], true);
+        assert_eq!(app.playlist.len(), 3);
+        assert_eq!(app.playlist.current_real_index(), Some(2));
+        // Without play-now the same call still dequeues
+        app.toggle_enqueue_tracks(&all[2..], false);
+        assert_eq!(app.playlist.len(), 2);
+    }
 
     #[test]
     fn test_source_tab_indices_and_labels() {
@@ -2572,5 +2771,98 @@ mod tests {
         assert_eq!(unified_tabs[0].1, "Queue");
         assert_eq!(unified_tabs[1].1, "Track");
         assert_eq!(unified_tabs[2].1, "Help");
+    }
+}
+
+/// `file://` URL for a path, percent-encoding everything but unreserved bytes and '/'.
+fn file_url(path: &std::path::Path) -> String {
+    let mut url = String::from("file://");
+    for &b in path.to_string_lossy().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+#[cfg(test)]
+mod file_url_tests {
+    use super::file_url;
+
+    #[test]
+    fn file_url_encodes_spaces_and_hash() {
+        let url = file_url(std::path::Path::new("/m/a b#c/é.mp3"));
+        assert_eq!(url, "file:///m/a%20b%23c/%C3%A9.mp3");
+    }
+}
+
+/// A cover decoded off the UI thread.
+struct CoverResult {
+    generation: u64,
+    image: Option<image::DynamicImage>,
+    /// File holding the cover, for the MPRIS art URL.
+    art_path: Option<std::path::PathBuf>,
+    /// `art_path` is a temporary PNG written by us (removed on the next track).
+    is_temp: bool,
+}
+
+/// Cache file for a downloaded remote cover.
+fn remote_cover_cache_path(cover_url: &str) -> std::path::PathBuf {
+    let cover_hash = crate::utils::hash::fnv1a_hex(cover_url);
+    directories::ProjectDirs::from("", "", "mixed")
+        .map(|p| p.cache_dir().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("covers")
+        .join(format!("{}.jpg", cover_hash))
+}
+
+/// Read, decode and (once) save the embedded cover of a local track.
+fn load_local_cover(generation: u64, path: &Path, title_key: &str) -> CoverResult {
+    let none = CoverResult {
+        generation,
+        image: None,
+        art_path: None,
+        is_temp: false,
+    };
+    let Some(cover_bytes) = metadata::read_cover_art(path) else {
+        return none;
+    };
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(&cover_bytes)).with_guessed_format() {
+            Ok(reader) => reader,
+            Err(_) => return none,
+        };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let Ok(image) = reader.decode() else {
+        return none;
+    };
+
+    let cache_dir = directories::ProjectDirs::from("", "", "mixed")
+        .map(|p| p.cache_dir().to_path_buf())
+        .unwrap_or_else(|| {
+            let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
+            let dir = std::env::temp_dir().join(format!("mixed-{}", user));
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            dir
+        });
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cover_hash = crate::utils::hash::fnv1a_hex(&format!("{}:{}", path.display(), title_key));
+    let tmp_path = cache_dir.join(format!("mixed_cover_{}.png", cover_hash));
+    let saved = tmp_path.exists() || image.save(&tmp_path).is_ok();
+    CoverResult {
+        generation,
+        image: Some(image),
+        art_path: saved.then_some(tmp_path),
+        is_temp: saved,
     }
 }

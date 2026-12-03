@@ -99,7 +99,8 @@ fn build_no_art_placeholder(area: Rect) -> Vec<ratatui::text::Line<'static>> {
 
 /// Returns the dynamic width for the album art pane, collapsing below 65 columns.
 pub fn art_pane_width(terminal_width: u16) -> u16 {
-    if terminal_width < 65 {
+    // Narrower, the panels need the whole width
+    if terminal_width < 90 {
         0
     } else {
         let width = (terminal_width * 35) / 100; // 35% of terminal width

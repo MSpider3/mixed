@@ -1,6 +1,6 @@
 [package]
 name = "mixed"
-version = "1.8.1"
+version = "1.9.0"
 edition = "2021"
 description = "A next-generation terminal music player written in Rust"
 license = "GPL-3.0"
@@ -17,13 +17,15 @@ path = "src/main.rs"
 # TUI
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
-ratatui-image = { version = "4", features = ["crossterm"] }
+ratatui-image = { version = "4", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
 
 # Audio decoding & playback (Symphonia, Rodio, RustFFT)
 symphonia = { version = "0.5", features = ["all"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 rustfft = "6"
+# Opus decoding (symphonia 0.5 has none); builds libopus from source, so no system library is needed
+symphonia-adapter-libopus = "0.2.9"
 
 # DSP / Visualization
 crossbeam-channel = "0.5"
@@ -37,7 +39,7 @@ libc = "0.2"
 walkdir = "2"
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 # XDG directories
@@ -52,6 +54,9 @@ ctrlc = { version = "3", features = ["termination"] }
 # Fuzzy search
 fuzzy-matcher = "0.3"
 regex = "1"
+# KuGou's lyrics files (online lyrics only)
+base64 = { version = "0.22", optional = true }
+miniz_oxide = { version = "0.8", optional = true }
 
 # Parallel iterators for library scanning
 rayon = "1"
@@ -59,6 +64,8 @@ rayon = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "fs", "io-util", "macros", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 ytmapi-rs = { version = "0.3", features = ["reqwest"], optional = true }
+# Reads ytmapi-rs's paged results (already in the dependency tree through it)
+futures-util = { version = "0.3", default-features = false, optional = true }
 # The HTTP client ytmapi-rs uses, named so mixed can give it an HTTP/1.1-only one
 reqwest-ytmapi = { package = "reqwest", version = "0.13", default-features = false, optional = true }
 librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
@@ -72,8 +79,8 @@ log = "0.4.34"
 
 [features]
 default = ["spotify", "youtube"]
-spotify = ["dep:reqwest", "dep:librespot-core", "dep:librespot-playback", "dep:oauth2", "dep:open", "dep:librespot-metadata", "dep:rustls"]
-youtube = ["dep:reqwest", "dep:ytmapi-rs", "dep:reqwest-ytmapi"]
+spotify = ["dep:reqwest", "dep:base64", "dep:miniz_oxide", "dep:librespot-core", "dep:librespot-playback", "dep:oauth2", "dep:open", "dep:librespot-metadata", "dep:rustls"]
+youtube = ["dep:reqwest", "dep:base64", "dep:miniz_oxide", "dep:ytmapi-rs", "dep:reqwest-ytmapi", "dep:futures-util"]
 
 [[example]]
 name = "spike_spotify"
@@ -85,6 +92,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Debug info made debug builds grow past 20 GB, and each test program 300 MB.
+# Panics still name the file and line, and backtraces the functions.
+[profile.dev]
+debug = false
+strip = "debuginfo"
 
 # Linux-only: D-Bus/MPRIS stack (playerctl, GNOME media controls)
 [target.'cfg(target_os = "linux")'.dependencies]

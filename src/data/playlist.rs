@@ -43,15 +43,23 @@ impl RepeatMode {
 /// A visual item for folder-grouped queue rendering.
 #[derive(Debug, Clone)]
 pub enum QueueVisualItem {
-    Header {
-        name: String,
-    },
+    Header { name: String },
     Separator,
-    Track {
-        entry_idx: usize,
-        title: String,
-        duration: String,
-    },
+    Track { entry_idx: usize },
+}
+
+/// The queue as the queue panel lists it, rebuilt only when the queue changes,
+/// so drawing a frame does not walk the whole queue.
+#[derive(Debug, Clone, Default)]
+pub struct QueueView {
+    pub show_folders: bool,
+    pub items: Vec<QueueVisualItem>,
+    /// The row in `items` of each entry
+    pub row_of: Vec<usize>,
+    /// The play-order position of each entry
+    pub play_pos: Vec<usize>,
+    /// Seconds of the tracks before each play-order position (one more value than tracks)
+    pub secs_before: Vec<u64>,
 }
 
 /// A single entry in the playlist / queue.
@@ -82,7 +90,7 @@ pub struct Playlist {
     pub repeat: RepeatMode,
     pub shuffle: bool,
     pub play_order: Vec<usize>,
-    pub cached_visual_items: std::cell::RefCell<Option<(bool, bool, Vec<QueueVisualItem>)>>,
+    pub cached_visual_items: std::cell::RefCell<Option<QueueView>>,
     pub entry_ids: std::collections::HashSet<TrackRef>,
 }
 
@@ -155,28 +163,18 @@ impl Playlist {
         self.entries.push(PlaylistEntry { id, metadata });
         self.play_order.push(new_idx);
 
-        // If shuffle is active, keep current first and shuffle the rest
+        // With shuffle on, slot the new entry at a random spot after the cursor (keeps history).
         if self.shuffle && self.play_order.len() > 1 {
-            let current_real = self.current_real_index().unwrap_or(0);
-            let mut others: Vec<usize> = (0..self.entries.len())
-                .filter(|&i| i != current_real)
-                .collect();
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as u32)
+                .map(|d| d.as_nanos() as u32)
                 .unwrap_or(12345)
-                + new_idx as u32;
+                .wrapping_add(new_idx as u32);
             let mut rng = Xorshift::new(seed);
-            if !others.is_empty() {
-                for i in (1..others.len()).rev() {
-                    let j = rng.gen_range(i + 1);
-                    others.swap(i, j);
-                }
-            }
-            let mut new_order = vec![current_real];
-            new_order.extend(others);
-            self.play_order = new_order;
-            self.current = 0;
+            self.play_order.pop();
+            let first = (self.current + 1).min(self.play_order.len());
+            let at = first + rng.gen_range(self.play_order.len() - first + 1);
+            self.play_order.insert(at, new_idx);
         }
     }
 
@@ -200,21 +198,23 @@ impl Playlist {
             }
             self.play_order = new_order;
 
-            // Restore self.current matching the playing_real
-            if let Some(real_idx) = playing_real {
-                let target_real = if real_idx >= idx {
-                    real_idx.saturating_sub(1)
-                } else {
-                    real_idx
-                };
-                if let Some(pos) = self.play_order.iter().position(|&o| o == target_real) {
-                    self.current = pos;
-                } else {
-                    self.current = 0;
+            // Keep the playing entry; if it was the one removed, stay at the same
+            // play-order position (the next track slides in).
+            self.current = match playing_real {
+                Some(real_idx) if real_idx != idx => {
+                    let target_real = if real_idx > idx {
+                        real_idx - 1
+                    } else {
+                        real_idx
+                    };
+                    self.play_order
+                        .iter()
+                        .position(|&o| o == target_real)
+                        .unwrap_or(0)
                 }
-            } else {
-                self.current = 0;
-            }
+                Some(_) => self.current,
+                None => 0,
+            };
 
             if self.current >= self.play_order.len() && !self.play_order.is_empty() {
                 self.current = self.play_order.len() - 1;
@@ -298,6 +298,28 @@ impl Playlist {
         }
     }
 
+    /// Manual "next": like `advance_track` but Repeat Track moves on like Repeat Queue.
+    pub fn skip_next(&mut self) -> bool {
+        let repeat = self.repeat;
+        if repeat == RepeatMode::Track {
+            self.repeat = RepeatMode::Queue;
+        }
+        let moved = self.advance_track();
+        self.repeat = repeat;
+        moved
+    }
+
+    /// Manual "previous": Repeat Track moves back like Repeat Queue.
+    pub fn skip_prev(&mut self) -> bool {
+        let repeat = self.repeat;
+        if repeat == RepeatMode::Track {
+            self.repeat = RepeatMode::Queue;
+        }
+        let moved = self.prev();
+        self.repeat = repeat;
+        moved
+    }
+
     pub fn prev(&mut self) -> bool {
         if self.play_order.is_empty() {
             return false;
@@ -323,35 +345,44 @@ impl Playlist {
         }
     }
 
+    /// Move entry `idx` one place earlier in the play order (the order the queue lists).
     pub fn move_up(&mut self, idx: usize) {
+        self.swap_in_play_order(idx, false);
+    }
+
+    /// Move entry `idx` one place later in the play order.
+    pub fn move_down(&mut self, idx: usize) {
+        self.swap_in_play_order(idx, true);
+    }
+
+    fn swap_in_play_order(&mut self, idx: usize, later: bool) {
+        let Some(pos) = self.play_order.iter().position(|&o| o == idx) else {
+            return;
+        };
+        let other = if later { pos + 1 } else { pos.wrapping_sub(1) };
+        if other >= self.play_order.len() {
+            return;
+        }
         *self.cached_visual_items.borrow_mut() = None;
-        if idx > 0 && idx < self.entries.len() {
-            self.entries.swap(idx, idx - 1);
-            for o in &mut self.play_order {
-                if *o == idx {
-                    *o = idx - 1;
-                } else if *o == idx - 1 {
-                    *o = idx;
-                }
-            }
+        self.play_order.swap(pos, other);
+        if self.current == pos {
+            self.current = other;
+        } else if self.current == other {
+            self.current = pos;
         }
     }
 
-    pub fn move_down(&mut self, idx: usize) {
-        *self.cached_visual_items.borrow_mut() = None;
-        if idx + 1 < self.entries.len() {
-            self.entries.swap(idx, idx + 1);
-            for o in &mut self.play_order {
-                if *o == idx {
-                    *o = idx + 1;
-                } else if *o == idx + 1 {
-                    *o = idx;
-                }
-            }
-        }
+    /// The entry listed one row before (or after) entry `idx` in the play order.
+    pub fn neighbor_in_play_order(&self, idx: usize, later: bool) -> usize {
+        let Some(pos) = self.play_order.iter().position(|&o| o == idx) else {
+            return idx;
+        };
+        let other = if later { pos + 1 } else { pos.wrapping_sub(1) };
+        self.play_order.get(other).copied().unwrap_or(idx)
     }
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
+        *self.cached_visual_items.borrow_mut() = None;
         self.shuffle = shuffle;
         if self.entries.is_empty() {
             self.play_order.clear();
@@ -388,77 +419,65 @@ impl Playlist {
         }
     }
 
-    pub fn get_visual_items(
-        &self,
-        show_folders: bool,
-        strip_track_numbers: bool,
-    ) -> std::cell::Ref<'_, [QueueVisualItem]> {
-        let is_cached =
-            if let Some((cached_show, cached_strip, _)) = &*self.cached_visual_items.borrow() {
-                *cached_show == show_folders && *cached_strip == strip_track_numbers
-            } else {
-                false
-            };
-
+    /// The queue panel's rows and lookups, from the cache when the queue is unchanged.
+    pub fn queue_view(&self, show_folders: bool) -> std::cell::Ref<'_, QueueView> {
+        let is_cached = self
+            .cached_visual_items
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| view.show_folders == show_folders);
         if !is_cached {
-            let mut cache = self.cached_visual_items.borrow_mut();
-            let mut items = Vec::new();
-            let mut prev_parent: Option<PathBuf> = None;
-            for (idx, entry) in self.entries.iter().enumerate() {
-                if show_folders {
-                    let parent = entry
-                        .id
-                        .local_path()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.to_path_buf());
-                    let same = match (&prev_parent, &parent) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => false,
-                    };
-                    if !same {
-                        if prev_parent.is_some() {
-                            items.push(QueueVisualItem::Separator);
-                        }
-                        if let Some(p) = &parent {
-                            let name = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Unknown")
-                                .to_string();
-                            items.push(QueueVisualItem::Header { name });
-                        }
-                        prev_parent = parent;
-                    }
-                }
-                items.push(QueueVisualItem::Track {
-                    entry_idx: idx,
-                    title: format!(
-                        "{} - {}",
-                        entry.metadata.display_title(strip_track_numbers),
-                        entry.metadata.display_artist()
-                    ),
-                    duration: "".to_string(),
-                });
-            }
-            *cache = Some((show_folders, strip_track_numbers, items));
+            *self.cached_visual_items.borrow_mut() = Some(self.build_queue_view(show_folders));
         }
-
-        std::cell::Ref::map(self.cached_visual_items.borrow(), |opt| {
-            &opt.as_ref().unwrap().2[..]
+        std::cell::Ref::map(self.cached_visual_items.borrow(), |view| {
+            view.as_ref().expect("filled above")
         })
     }
 
-    pub fn visual_to_real(
-        &self,
-        visual_idx: usize,
-        show_folders: bool,
-        strip_track_numbers: bool,
-    ) -> Option<usize> {
-        let items = self.get_visual_items(show_folders, strip_track_numbers);
-        items.get(visual_idx).and_then(|item| match item {
-            QueueVisualItem::Track { entry_idx, .. } => Some(*entry_idx),
-            _ => None,
-        })
+    fn build_queue_view(&self, show_folders: bool) -> QueueView {
+        let n = self.entries.len();
+        let mut view = QueueView {
+            show_folders,
+            row_of: vec![0; n],
+            play_pos: vec![usize::MAX; n],
+            secs_before: vec![0],
+            ..QueueView::default()
+        };
+        let mut prev_parent: Option<&std::path::Path> = None;
+        // Listed in play order: what plays next follows the current track.
+        for (pos, &idx) in self.play_order.iter().enumerate() {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            if show_folders {
+                let parent = entry.id.local_path().and_then(|p| p.parent());
+                if parent.is_none() || parent != prev_parent {
+                    if prev_parent.is_some() {
+                        view.items.push(QueueVisualItem::Separator);
+                    }
+                    if let Some(p) = parent {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+                        view.items.push(QueueVisualItem::Header { name });
+                    }
+                    prev_parent = parent;
+                }
+            }
+            view.row_of[idx] = view.items.len();
+            view.play_pos[idx] = pos;
+            let secs = entry.metadata.duration.map_or(0, |d| d.as_secs());
+            view.secs_before
+                .push(view.secs_before.last().copied().unwrap_or(0) + secs);
+            view.items.push(QueueVisualItem::Track { entry_idx: idx });
+        }
+        view
+    }
+
+    pub fn get_visual_items(&self, show_folders: bool) -> std::cell::Ref<'_, [QueueVisualItem]> {
+        std::cell::Ref::map(self.queue_view(show_folders), |view| &view.items[..])
     }
 
     pub fn ids(&self) -> Vec<TrackRef> {
@@ -483,15 +502,6 @@ impl Playlist {
         // Insert into play_order right after the current cursor
         let insert_at = (self.current + 1).min(self.play_order.len());
         self.play_order.insert(insert_at, new_real_idx);
-    }
-
-    /// Returns total duration of all queued tracks in whole seconds.
-    pub fn total_duration_secs(&self) -> u64 {
-        self.entries
-            .iter()
-            .filter_map(|e| e.metadata.duration)
-            .map(|d| d.as_secs())
-            .sum()
     }
 }
 
@@ -521,6 +531,44 @@ mod tests {
 
     fn add_track(playlist: &mut Playlist, name: &str) {
         playlist.add(PathBuf::from(name), TrackMetadata::default());
+    }
+
+    fn listed_entries(playlist: &Playlist) -> Vec<usize> {
+        playlist
+            .get_visual_items(false)
+            .iter()
+            .filter_map(|item| match item {
+                QueueVisualItem::Track { entry_idx, .. } => Some(*entry_idx),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_lists_play_next_right_after_current() {
+        let mut playlist = Playlist::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            add_track(&mut playlist, name);
+        }
+        playlist.play_next(PathBuf::from("n.mp3"), TrackMetadata::default());
+        assert_eq!(listed_entries(&playlist), vec![0, 3, 1, 2]);
+        assert_eq!(playlist.neighbor_in_play_order(0, true), 3);
+        assert_eq!(playlist.neighbor_in_play_order(2, true), 2);
+    }
+
+    #[test]
+    fn move_down_swaps_in_play_order_and_keeps_playing_track() {
+        let mut playlist = Playlist::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            add_track(&mut playlist, name);
+        }
+        playlist.current = 1;
+        playlist.move_down(1);
+        assert_eq!(listed_entries(&playlist), vec![0, 2, 1]);
+        assert_eq!(playlist.current_real_index(), Some(1));
+        playlist.move_up(1);
+        assert_eq!(listed_entries(&playlist), vec![0, 1, 2]);
+        assert_eq!(playlist.current_real_index(), Some(1));
     }
 
     #[test]
@@ -560,6 +608,59 @@ mod tests {
     }
 
     #[test]
+    fn remove_playing_entry_keeps_position_not_previous() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c"] {
+            add_track(&mut p, n);
+        }
+        p.current = 1;
+        p.remove(1);
+        assert_eq!(
+            p.current_entry().unwrap().id,
+            TrackRef::Local(PathBuf::from("c"))
+        );
+        p.remove(1);
+        assert_eq!(
+            p.current_entry().unwrap().id,
+            TrackRef::Local(PathBuf::from("a"))
+        );
+    }
+
+    #[test]
+    fn shuffle_add_keeps_history_and_cursor() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c", "d"] {
+            add_track(&mut p, n);
+        }
+        p.set_shuffle(true);
+        let before = p.play_order.clone();
+        add_track(&mut p, "e");
+        assert_eq!(p.current, 0);
+        assert_eq!(p.play_order.len(), 5);
+        assert_eq!(p.play_order[0], before[0]);
+        let rest: Vec<_> = p.play_order.iter().copied().filter(|&i| i != 4).collect();
+        assert_eq!(rest, before);
+        assert!(p.play_order.contains(&4));
+    }
+
+    #[test]
+    fn skip_next_and_prev_move_under_repeat_track() {
+        let mut p = Playlist::new();
+        for n in ["a", "b", "c"] {
+            add_track(&mut p, n);
+        }
+        p.repeat = RepeatMode::Track;
+        p.current = 1;
+        assert!(p.skip_next());
+        assert_eq!(p.current, 2);
+        assert!(p.skip_prev());
+        assert_eq!(p.current, 1);
+        assert_eq!(p.repeat, RepeatMode::Track);
+        assert!(p.advance_track());
+        assert_eq!(p.current, 1);
+    }
+
+    #[test]
     fn test_remove_cleans_entry_ids() {
         let mut playlist = Playlist::new();
         add_track(&mut playlist, "track1.mp3");
@@ -584,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn test_total_duration_secs() {
+    fn queue_view_sums_durations_and_maps_rows() {
         let mut playlist = Playlist::new();
         let m1 = TrackMetadata {
             duration: Some(std::time::Duration::from_secs(125)),
@@ -598,7 +699,18 @@ mod tests {
         playlist.add(PathBuf::from("t1.mp3"), m1);
         playlist.add(PathBuf::from("t2.mp3"), m2);
 
-        assert_eq!(playlist.total_duration_secs(), 200);
+        // Seconds before each play-order position, and the whole queue's at the end
+        assert_eq!(playlist.queue_view(false).secs_before, vec![0, 125, 200]);
+        playlist.play_next(PathBuf::from("t0.mp3"), TrackMetadata::default());
+        let view = playlist.queue_view(true);
+        assert_eq!(view.secs_before.last(), Some(&200));
+        // Each entry's row and play position match the listed order
+        for (row, item) in view.items.iter().enumerate() {
+            if let QueueVisualItem::Track { entry_idx } = item {
+                assert_eq!(view.row_of[*entry_idx], row);
+                assert_eq!(playlist.play_order[view.play_pos[*entry_idx]], *entry_idx);
+            }
+        }
     }
 
     #[test]

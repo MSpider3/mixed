@@ -3,10 +3,21 @@ use crossterm::event::{self, KeyCode, KeyEventKind, MouseButton, MouseEventKind}
 use crate::app::{ActivePanel, App};
 
 /// Handle a crossterm key event. Returns true if the app should quit.
-pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
+pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
     // Ignore release events to prevent double processing
     if key.kind == KeyEventKind::Release {
         return false;
+    }
+
+    // Some terminals report Shift+s as 's' plus the Shift modifier: that is 'S'
+    if let KeyCode::Char(c) = key.code {
+        let only_shift = key.modifiers & !event::KeyModifiers::SHIFT == event::KeyModifiers::NONE;
+        if c.is_ascii_lowercase()
+            && key.modifiers.contains(event::KeyModifiers::SHIFT)
+            && only_shift
+        {
+            key.code = KeyCode::Char(c.to_ascii_uppercase());
+        }
     }
 
     // Explicit Ctrl+C global quit
@@ -236,8 +247,11 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
                 .pending_seek
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or_else(|| app.player().map(|p| p.elapsed_ms()).unwrap_or(0));
-            let target =
-                (starting_position + 5000).min(app.player().map(|p| p.duration_ms()).unwrap_or(0));
+            let duration = app.player().map(|p| p.duration_ms()).unwrap_or(0);
+            let mut target = starting_position + 5000;
+            if duration > 0 {
+                target = target.min(duration);
+            }
             app.pending_seek = Some(std::time::Duration::from_millis(target));
             app.last_seek_input = Some(std::time::Instant::now());
             app.refresh_needed = true;
@@ -262,6 +276,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.open_lyrics_picker();
             }
         }
+        // Lyrics too early: delay them; too late: bring them forward
+        KeyCode::Char('.') => app.adjust_lyrics_offset(100),
+        KeyCode::Char(',') => app.adjust_lyrics_offset(-100),
 
         // Navigation
         KeyCode::Up | KeyCode::Char('k') => scroll_up(app),
@@ -284,21 +301,13 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::Delete => handle_delete(app),
         KeyCode::Char('f') => {
             if app.active_panel == ActivePanel::Queue {
-                let idx = app.queue_cursor;
-                app.playlist.move_up(idx);
-                if app.queue_cursor > 0 {
-                    app.queue_cursor -= 1;
-                }
+                app.playlist.move_up(app.queue_cursor);
                 app.refresh_needed = true;
             }
         }
         KeyCode::Char('g') => {
             if app.active_panel == ActivePanel::Queue {
-                let idx = app.queue_cursor;
-                app.playlist.move_down(idx);
-                if app.queue_cursor + 1 < app.playlist.len() {
-                    app.queue_cursor += 1;
-                }
+                app.playlist.move_down(app.queue_cursor);
                 app.refresh_needed = true;
             }
         }
@@ -499,9 +508,7 @@ fn handle_dir_input(app: &mut App, key: event::KeyEvent) -> bool {
 fn scroll_up(app: &mut App) {
     match app.active_panel {
         ActivePanel::Queue => {
-            if app.queue_cursor > 0 {
-                app.queue_cursor -= 1;
-            }
+            app.queue_cursor = app.playlist.neighbor_in_play_order(app.queue_cursor, false);
         }
         ActivePanel::Library => {
             if app.source == crate::app::SourceTab::Spotify
@@ -539,10 +546,7 @@ fn scroll_up(app: &mut App) {
 fn scroll_down(app: &mut App) {
     match app.active_panel {
         ActivePanel::Queue => {
-            let max = app.playlist.len().saturating_sub(1);
-            if app.queue_cursor < max {
-                app.queue_cursor += 1;
-            }
+            app.queue_cursor = app.playlist.neighbor_in_play_order(app.queue_cursor, true);
         }
         ActivePanel::Library => {
             if app.source == crate::app::SourceTab::Spotify
@@ -745,7 +749,9 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
                             let total = app.playlist.len();
                             if total > 0 {
                                 let target = (ratio * total as f64).round() as usize;
-                                app.queue_cursor = target.min(total.saturating_sub(1));
+                                let pos = target.min(total.saturating_sub(1));
+                                app.queue_cursor =
+                                    app.playlist.play_order.get(pos).copied().unwrap_or(pos);
                             }
                         }
                         ActivePanel::Library => {
@@ -756,10 +762,24 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
                             }
                         }
                         ActivePanel::Search => {
-                            let total = app.search_results.len();
-                            if total > 0 {
-                                let target = (ratio * total as f64).round() as usize;
-                                app.search_cursor = target.min(total.saturating_sub(1));
+                            let remote = matches!(
+                                app.source,
+                                crate::app::SourceTab::Spotify | crate::app::SourceTab::YouTube
+                            );
+                            if remote {
+                                if let Some(view) = app.active_source_view_mut() {
+                                    let total = view.search_results.len();
+                                    if total > 0 {
+                                        let target = (ratio * total as f64).round() as usize;
+                                        view.search_cursor = target.min(total - 1);
+                                    }
+                                }
+                            } else {
+                                let total = app.search_results.len();
+                                if total > 0 {
+                                    let target = (ratio * total as f64).round() as usize;
+                                    app.search_cursor = target.min(total - 1);
+                                }
                             }
                         }
                         _ => {}

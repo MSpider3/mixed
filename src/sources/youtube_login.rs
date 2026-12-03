@@ -153,6 +153,17 @@ async fn read_cookies(browser: &Browser, profile: &Path, yt_dlp: &str) -> Result
     };
     let out = profile.with_file_name("youtube-cookies.txt");
     let _ = std::fs::remove_file(&out);
+    // Created private first: yt-dlp keeps the mode of a file that exists
+    let mut private = std::fs::OpenOptions::new();
+    private.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        private.mode(0o600);
+    }
+    private
+        .open(&out)
+        .map_err(|e| format!("Could not prepare the cookie file: {}", e))?;
     // yt-dlp writes the cookie file even though it cannot open the placeholder URL,
     // which keeps it from making any request
     let result = tokio::process::Command::new(yt_dlp)
@@ -160,6 +171,7 @@ async fn read_cookies(browser: &Browser, profile: &Path, yt_dlp: &str) -> Result
         .arg(&out)
         .args(["--skip-download", "about:blank"])
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("Could not run yt-dlp to read the cookies: {}", e))?;

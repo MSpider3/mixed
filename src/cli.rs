@@ -18,7 +18,19 @@ pub struct CliOptions {
 }
 
 impl CliOptions {
+    /// Parse the command line; a usage error is printed and ends the program (exit 2).
     pub fn parse<I, T>(args: I) -> CliAction
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        Self::try_parse(args).unwrap_or_else(|message| {
+            eprintln!("{}: {}\nTry '{} --help'.", NAME, message, NAME);
+            std::process::exit(2);
+        })
+    }
+
+    fn try_parse<I, T>(args: I) -> Result<CliAction, String>
     where
         I: IntoIterator<Item = T>,
         T: Into<String>,
@@ -36,46 +48,63 @@ impl CliOptions {
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
-                "-h" | "--help" => return CliAction::Help,
-                "-v" | "-V" | "--version" => return CliAction::Version,
+                "-h" | "--help" => return Ok(CliAction::Help),
+                "-v" | "-V" | "--version" => return Ok(CliAction::Version),
                 "-d" | "--dir" => {
-                    if let Some(next) = iter.next() {
-                        opts.music_dir = Some(PathBuf::from(next));
-                    }
+                    let next = iter
+                        .next()
+                        .ok_or_else(|| format!("{} needs a value", arg))?;
+                    opts.music_dir = Some(existing_dir(next)?);
                 }
                 "-p" | "--play" => {
-                    if let Some(next) = iter.next() {
-                        opts.play_file = Some(PathBuf::from(next));
-                    }
+                    let next = iter
+                        .next()
+                        .ok_or_else(|| format!("{} needs a value", arg))?;
+                    opts.play_file = Some(existing_file(next)?);
                 }
                 _ if arg.starts_with("--dir=") => {
                     let val = &arg["--dir=".len()..];
-                    opts.music_dir = Some(PathBuf::from(val));
+                    opts.music_dir = Some(existing_dir(val)?);
                 }
                 _ if arg.starts_with("--play=") => {
                     let val = &arg["--play=".len()..];
-                    opts.play_file = Some(PathBuf::from(val));
+                    opts.play_file = Some(existing_file(val)?);
                 }
                 _ if !arg.starts_with('-') => {
                     let path = PathBuf::from(arg);
                     if path.is_dir() {
                         opts.music_dir = Some(path);
-                    } else {
-                        // If file or unknown path, treat as play target
+                    } else if path.is_file() {
                         opts.play_file = Some(path);
+                    } else {
+                        return Err(format!("no such file or directory: {}", arg));
                     }
                 }
                 _ => {
-                    // Unknown flag: treat as request for help or skip
-                    if arg.starts_with('-') {
-                        eprintln!("Unknown option: {}", arg);
-                        return CliAction::Help;
-                    }
+                    return Err(format!("unknown option: {}", arg));
                 }
             }
         }
 
-        CliAction::Run(opts)
+        Ok(CliAction::Run(opts))
+    }
+}
+
+fn existing_dir(arg: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(arg);
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(format!("not a directory: {}", arg))
+    }
+}
+
+fn existing_file(arg: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(arg);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("not a file: {}", arg))
     }
 }
 
@@ -143,9 +172,9 @@ mod tests {
     #[test]
     fn test_cli_dir_flag() {
         assert_eq!(
-            CliOptions::parse(vec!["mixed", "--dir", "/path/to/music"]),
+            CliOptions::parse(vec!["mixed", "--dir", env!("CARGO_MANIFEST_DIR")]),
             CliAction::Run(CliOptions {
-                music_dir: Some(PathBuf::from("/path/to/music")),
+                music_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
                 play_file: None,
             })
         );
@@ -153,12 +182,36 @@ mod tests {
 
     #[test]
     fn test_cli_play_flag() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         assert_eq!(
-            CliOptions::parse(vec!["mixed", "--play", "/path/to/song.mp3"]),
+            CliOptions::parse(vec!["mixed", "--play", file]),
             CliAction::Run(CliOptions {
                 music_dir: None,
-                play_file: Some(PathBuf::from("/path/to/song.mp3")),
+                play_file: Some(PathBuf::from(file)),
             })
         );
+    }
+
+    #[test]
+    fn test_cli_flag_without_value_is_an_error() {
+        assert!(CliOptions::try_parse(vec!["mixed", "-d"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "--play"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_dir_and_play_must_exist() {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(CliOptions::try_parse(vec!["mixed", "-d", "/no/such/dir"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "--dir=/no/such/dir"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "-d", manifest]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "-p", "/no/such/file.mp3"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "--play=/no/such/file.mp3"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "-p", env!("CARGO_MANIFEST_DIR")]).is_err());
+    }
+
+    #[test]
+    fn test_cli_missing_path_is_an_error() {
+        assert!(CliOptions::try_parse(vec!["mixed", "/no/such/path.mp3"]).is_err());
+        assert!(CliOptions::try_parse(vec!["mixed", "--bogus"]).is_err());
     }
 }

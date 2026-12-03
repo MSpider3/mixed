@@ -90,7 +90,7 @@ Quickly explore artist discography, lyrics, or background information in your de
 ### 🎤 Lyrics for Every Source
 Lyrics are shown for local files, Spotify and YouTube Music alike, synced to the music where possible:
 - A track's own lyrics come first: a `.lrc` file next to a local song, or the lyrics in its tags.
-- Otherwise they are looked up online when the track starts: Spotify's own lyrics for Spotify tracks, then [Karalyr](https://www.karalyr.com) (word-by-word), [LRCLIB](https://lrclib.net), [Better Lyrics](https://betterlyrics.org)' community lyrics and [LyricsPlus](https://github.com/ibratabian17/lyricsplus).
+- Otherwise they are looked up online when the track starts: Spotify's own lyrics for Spotify tracks, YouTube Music's own lyrics for YouTube tracks, and [Karalyr](https://www.karalyr.com), [LRCLIB](https://lrclib.net), [Better Lyrics](https://betterlyrics.org), [LyricsPlus](https://github.com/ibratabian17/lyricsplus) (Apple Music, QQ Music), KuGou and Genius, all asked at once. Word-synced lyrics win over line-synced ones, and words masked as `f***` are filled in from Genius.
 - What is found is saved, as `Song.lrc` next to a local song or in the cache for streamed tracks, so each track is looked up once.
 - Press `y` in the **Track (F4)** view to choose different lyrics when the wrong ones were found. A `.lrc` file you made yourself is never replaced without asking.
 
@@ -98,12 +98,12 @@ See the [Lyrics guide](docs/lyrics.md) for details.
 
 ### 🌐 Multi-Source Streaming (Spotify, YouTube Music & Local)
 Seamlessly search, browse, enqueue, and play music across multiple sources in one unified player:
-- **Local Library (`Ctrl+1` / `Alt+1`)**: Zero-dependency offline audio playback for FLAC, MP3, WAV, and OGG files with embedded metadata and synchronized lyrics.
+- **Local Library (`Ctrl+1` / `Alt+1`)**: Zero-dependency offline audio playback for FLAC, MP3, WAV, Ogg, Opus and M4A files with embedded metadata and synchronized lyrics.
 - **Spotify (`Ctrl+2` / `Alt+2`)**: Search and library navigation (Made for you, Liked Songs, Recently Played, Top Tracks, Playlists, Albums) with raw PCM playback powered by `librespot`, album names and cover art (requires Spotify Premium). Playlists Spotify makes (Daily Mix, Discover Weekly, radio, editorial playlists), which Spotify's Web API no longer gives to apps like `mixed`, are read through `librespot` the way the desktop app reads them.
 - **YouTube Music (`Ctrl+3` / `Alt+3`)**: Search and browse YouTube Music tracks with background audio caching and 50% sequential prefetch via `yt-dlp`. Tracks are streamed in pieces like YouTube Music apps do, so playback starts with the first piece and seeking is immediate; the audio URLs of the next tracks are found ahead of time. Search works without an account. `Enter` in the YouTube Library tab signs in through a browser window that only `mixed` uses, so the sign-in lasts instead of expiring like a copied cookie; it adds your own library and is used for downloads when YouTube asks for a signed-in session. `yt-dlp` needs a JavaScript runtime (Deno or Node.js).
 - **Unified Queue (`Ctrl+4` / `Alt+4`)**: Mix tracks from local files, Spotify, and YouTube in a single queue with automatic cross-source advancing. The queue, including remote tracks, is restored on the next launch.
 
-Remote libraries and search results are shown as a tree like the local library: `Enter` opens and closes albums, playlists and folders. Each source remembers its own tab and cursor. A track that fails to load is skipped, and playback stops after three failures in a row. Lyrics are shown for every source: from the song's own `.lrc` file or tags, from Spotify, or looked up online (see [Lyrics](docs/lyrics.md)).
+Remote libraries and search results are shown as a tree like the local library: `→` (or `Space`) opens an album, playlist or folder and `←` goes back, while `Enter` queues all its tracks (again: takes them out). Each source remembers its own tab and cursor. A track that fails to load is skipped, and playback stops after three failures in a row. Lyrics are shown for every source: from the song's own `.lrc` file or tags, from Spotify, or looked up online (see [Lyrics](docs/lyrics.md)).
 
 ---
 
@@ -144,10 +144,10 @@ For detailed instructions on configuring streaming sources, see the dedicated gu
 You can download the pre-compiled binary for your system from the **[Releases](../../releases)** page.
 
 #### Linux (x86_64)
-1. Download `mixed-v1.8.1-x86_64-unknown-linux-gnu.tar.gz`.
+1. Download `mixed-v1.9.0-x86_64-unknown-linux-gnu.tar.gz`.
 2. Extract the archive:
    ```bash
-   tar -xzf mixed-v1.8.1-x86_64-unknown-linux-gnu.tar.gz
+   tar -xzf mixed-v1.9.0-x86_64-unknown-linux-gnu.tar.gz
    ```
 3. Move the `mixed` binary to your system PATH (e.g. `/usr/local/bin`):
    ```bash
@@ -156,10 +156,10 @@ You can download the pre-compiled binary for your system from the **[Releases](.
 4. Run the player by typing `mixed` in your terminal.
 
 #### macOS (Apple Silicon or Intel)
-1. Download either `mixed-v1.8.1-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `mixed-v1.8.1-x86_64-apple-darwin.tar.gz` (Intel).
+1. Download either `mixed-v1.9.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `mixed-v1.9.0-x86_64-apple-darwin.tar.gz` (Intel).
 2. Extract the archive:
    ```bash
-   tar -xzf mixed-v1.8.1-*.tar.gz
+   tar -xzf mixed-v1.9.0-*.tar.gz
    ```
 3. Move `mixed` to a directory in your PATH (e.g. `/usr/local/bin`):
    ```bash
@@ -171,7 +171,7 @@ You can download the pre-compiled binary for your system from the **[Releases](.
    ```
 
 #### Windows (x86_64)
-1. Download `mixed-v1.8.1-x86_64-pc-windows-msvc.zip`.
+1. Download `mixed-v1.9.0-x86_64-pc-windows-msvc.zip`.
 2. Extract the `.zip` file.
 3. Move `mixed.exe` to a folder of your choice and run it in a terminal emulator (Windows Terminal, PowerShell, or Command Prompt).
 
@@ -245,7 +245,8 @@ mixed --play /path/to/song.flac
 | `r` | Cycle repeat mode (off → track → queue) | Playback |
 | `R` | Start the radio of the selected or playing Spotify / YouTube track: similar songs, queued after the current one | Playback |
 | `Enter` | Enqueue or dequeue selected item / Play selected queue item | Queue / Library / Search |
-| `Enter` | Open or close the selected album, playlist or folder; sign in when not connected | Spotify / YouTube |
+| `Enter` | Queue (or take out) all tracks of the selected album, playlist or folder, or play the track; sign in when not connected | Spotify / YouTube |
+| `→` / `Space` | Open the selected album, playlist or folder (`←` goes back) | Spotify / YouTube |
 | `Enter` on "Add all N tracks" | Queue every track of the open folder (again: take them out) | Spotify / YouTube |
 | `c` | Sign in with your own Spotify Client ID / paste a YouTube cookie | Spotify / YouTube Library |
 | `Alt + Enter` | Enqueue selected item and play immediately | Library / Search |
@@ -261,6 +262,7 @@ mixed --play /path/to/song.flac
 | `v` | Toggle spectrum/braille visualizer mode | Display |
 | `m` | Toggle full lyrics / 3-line timed lyrics view | Display |
 | `y` | Choose other lyrics for the playing track | Now Playing |
+| `,` / `.` | Show the synced lyrics 0.1 s earlier / later (kept for the track) | Now Playing |
 | `↑` / `↓`, `Enter`, `/`, `Esc` | Move, use the selected row, search with your own words, close | Lyrics list |
 | `b` / `B` | Search artist in default web browser | Web Search |
 

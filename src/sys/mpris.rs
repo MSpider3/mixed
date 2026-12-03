@@ -78,13 +78,52 @@ pub type SharedMprisState = Arc<MprisState>;
 #[allow(dead_code)]
 pub use super::MediaCommand as MprisCommand;
 
+/// Track id used while the app has not named the track.
+const NO_TRACK_PATH: &str = "/org/mpris/MediaPlayer2/Track/0";
+
+/// The object path of the current track.
+fn track_path(meta: &MprisMetadataStrings) -> zbus::zvariant::ObjectPath<'static> {
+    zbus::zvariant::ObjectPath::try_from(meta.track_id.clone())
+        .or_else(|_| zbus::zvariant::ObjectPath::try_from(NO_TRACK_PATH))
+        .expect("the fallback track path is valid")
+        .into_owned()
+}
+
+/// The `Metadata` property: what the getter returns and the change signal carries.
+fn build_metadata(
+    meta: &MprisMetadataStrings,
+    length_us: i64,
+) -> HashMap<String, zbus::zvariant::Value<'static>> {
+    use zbus::zvariant::Value;
+    let mut map = HashMap::new();
+    map.insert("xesam:title".into(), Value::from(meta.title.clone()));
+    map.insert(
+        "xesam:artist".into(),
+        Value::from(vec![meta.artist.clone()]),
+    );
+    map.insert("xesam:album".into(), Value::from(meta.album.clone()));
+    if !meta.art_url.is_empty() {
+        map.insert("mpris:artUrl".into(), Value::from(meta.art_url.clone()));
+    }
+    if !meta.url.is_empty() {
+        map.insert("xesam:url".into(), Value::from(meta.url.clone()));
+    }
+    map.insert("mpris:length".into(), Value::from(length_us));
+    map.insert("mpris:trackid".into(), Value::from(track_path(meta)));
+    map
+}
+
 /// MPRIS2 MediaPlayer2 root interface.
-struct MediaPlayer2Root;
+struct MediaPlayer2Root {
+    command_tx: crossbeam_channel::Sender<MediaCommand>,
+}
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl MediaPlayer2Root {
     fn raise(&self) {}
-    fn quit(&self) {}
+    fn quit(&self) {
+        let _ = self.command_tx.try_send(MediaCommand::Quit);
+    }
 
     #[zbus(property)]
     fn can_quit(&self) -> bool {
@@ -167,9 +206,27 @@ impl MediaPlayer2Player {
     fn seek(&self, offset: i64) {
         self.send_command(MediaCommand::Seek(offset));
     }
-    fn set_position(&self, _track_id: zbus::zvariant::ObjectPath<'_>, position: i64) {
-        self.send_command(MediaCommand::SetPosition(position));
+    fn set_position(&self, track_id: zbus::zvariant::ObjectPath<'_>, position: i64) {
+        // A position meant for another track (e.g. the one that just ended) is void
+        let current = self
+            .state
+            .metadata
+            .read()
+            .map(|meta| track_path(&meta))
+            .unwrap_or_else(|_| {
+                zbus::zvariant::ObjectPath::from_static_str_unchecked(NO_TRACK_PATH)
+            });
+        if track_id == current {
+            self.send_command(MediaCommand::SetPosition(position));
+        }
     }
+
+    /// The position changed other than by playing (MPRIS spec 2.6).
+    #[zbus(signal)]
+    async fn seeked(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        position: i64,
+    ) -> zbus::Result<()>;
 
     // ── Read properties ──────────────────────────────────────────────────────
 
@@ -218,50 +275,7 @@ impl MediaPlayer2Player {
         let Ok(meta) = self.state.metadata.read() else {
             return HashMap::new();
         };
-        let mut map = HashMap::new();
-        map.insert(
-            "xesam:title".into(),
-            zbus::zvariant::Value::from(meta.title.clone()),
-        );
-        map.insert(
-            "xesam:artist".into(),
-            zbus::zvariant::Value::from(vec![meta.artist.clone()]),
-        );
-        map.insert(
-            "xesam:album".into(),
-            zbus::zvariant::Value::from(meta.album.clone()),
-        );
-
-        if !meta.art_url.is_empty() {
-            map.insert(
-                "mpris:artUrl".into(),
-                zbus::zvariant::Value::from(meta.art_url.clone()),
-            );
-        }
-
-        if !meta.url.is_empty() {
-            map.insert(
-                "xesam:url".into(),
-                zbus::zvariant::Value::from(meta.url.clone()),
-            );
-        }
-
-        map.insert(
-            "mpris:length".into(),
-            zbus::zvariant::Value::from(self.state.length_us.load(Ordering::Relaxed)),
-        );
-        let track_path = if !meta.track_id.is_empty() {
-            zbus::zvariant::ObjectPath::try_from(meta.track_id.clone()).unwrap_or_else(|_| {
-                zbus::zvariant::ObjectPath::try_from("/org/mpris/MediaPlayer2/Track/0").unwrap()
-            })
-        } else {
-            zbus::zvariant::ObjectPath::try_from("/org/mpris/MediaPlayer2/Track/0").unwrap()
-        };
-        map.insert(
-            "mpris:trackid".into(),
-            zbus::zvariant::Value::from(track_path),
-        );
-        map
+        build_metadata(&meta, self.state.length_us.load(Ordering::Relaxed))
     }
 
     #[zbus(property)]
@@ -361,7 +375,9 @@ pub fn start_mpris(
                 }
             };
 
-            let root = MediaPlayer2Root;
+            let root = MediaPlayer2Root {
+                command_tx: command_tx_clone.clone(),
+            };
             let player = MediaPlayer2Player {
                 state: state_clone.clone(),
                 command_tx: command_tx_clone,
@@ -411,6 +427,9 @@ pub fn start_mpris(
             let mut last_can_go_previous = false;
             let mut last_can_play = false;
             let mut last_can_pause = false;
+            let mut last_length_us = 0;
+            let mut last_track_id = String::new();
+            let mut last_url = String::new();
 
             loop {
                 // Wait for a notification OR a periodic shutdown-check tick.
@@ -449,23 +468,20 @@ pub fn start_mpris(
                 let can_play = state_clone.can_play.load(Ordering::Relaxed);
                 let can_pause = state_clone.can_pause.load(Ordering::Relaxed);
 
-                let (title, artist, album, art_url) = {
+                let meta = {
                     let Ok(meta) = state_clone.metadata.read() else {
                         continue;
                     };
-                    (
-                        meta.title.clone(),
-                        meta.artist.clone(),
-                        meta.album.clone(),
-                        meta.art_url.clone(),
-                    )
+                    meta.clone()
                 };
+                let (title, artist, album, art_url) = (
+                    meta.title.clone(),
+                    meta.artist.clone(),
+                    meta.album.clone(),
+                    meta.art_url.clone(),
+                );
 
                 let mut changed: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-
-                if let Some(pos) = seeked_val {
-                    changed.insert("Position", zbus::zvariant::Value::from(pos));
-                }
 
                 if status != last_status {
                     let status_str = match status {
@@ -482,40 +498,11 @@ pub fn start_mpris(
                     || artist != last_artist
                     || album != last_album
                     || art_url != last_art_url
+                    || length_us != last_length_us
+                    || meta.track_id != last_track_id
+                    || meta.url != last_url
                 {
-                    let mut map: HashMap<String, zbus::zvariant::Value<'_>> = HashMap::new();
-                    map.insert(
-                        "xesam:title".to_string(),
-                        zbus::zvariant::Value::from(title.clone()),
-                    );
-                    map.insert(
-                        "xesam:artist".to_string(),
-                        zbus::zvariant::Value::from(vec![artist.clone()]),
-                    );
-                    map.insert(
-                        "xesam:album".to_string(),
-                        zbus::zvariant::Value::from(album.clone()),
-                    );
-
-                    if !art_url.is_empty() {
-                        map.insert(
-                            "mpris:artUrl".to_string(),
-                            zbus::zvariant::Value::from(art_url.clone()),
-                        );
-                    }
-
-                    map.insert(
-                        "mpris:length".to_string(),
-                        zbus::zvariant::Value::from(length_us),
-                    );
-                    map.insert(
-                        "mpris:trackid".to_string(),
-                        zbus::zvariant::Value::from(
-                            zbus::zvariant::ObjectPath::try_from("/org/mpris/MediaPlayer2/Track/0")
-                                .unwrap(),
-                        ),
-                    );
-
+                    let map = build_metadata(&meta, length_us);
                     changed.insert("Metadata", zbus::zvariant::Value::from(map));
                 }
                 if (volume - last_volume).abs() > 0.01 {
@@ -554,26 +541,8 @@ pub fn start_mpris(
                 if let Ok(emitter) =
                     zbus::object_server::SignalEmitter::new(&conn, "/org/mpris/MediaPlayer2")
                 {
-                    // Emit Seeked(position: x) per MPRIS spec §2.6.
-                    // We emit it as a PropertiesChanged entry so the position is always
-                    // current; the dedicated Seeked signal is also fired for clients that
-                    // listen explicitly (e.g. playerctl).
                     if let Some(pos) = seeked_val {
-                        // Emit PropertiesChanged for Position so all clients pick it up
-                        let mut seeked_changed: HashMap<&str, zbus::zvariant::Value<'_>> =
-                            HashMap::new();
-                        seeked_changed.insert("Position", zbus::zvariant::Value::from(pos));
-                        let _ = emitter
-                            .emit(
-                                "org.freedesktop.DBus.Properties",
-                                "PropertiesChanged",
-                                &(
-                                    "org.mpris.MediaPlayer2.Player",
-                                    &seeked_changed,
-                                    &[] as &[&str],
-                                ),
-                            )
-                            .await;
+                        let _ = MediaPlayer2Player::seeked(&emitter, pos).await;
                     }
 
                     if !changed.is_empty() {
@@ -597,6 +566,9 @@ pub fn start_mpris(
                         last_can_go_previous = can_go_previous;
                         last_can_play = can_play;
                         last_can_pause = can_pause;
+                        last_length_us = length_us;
+                        last_track_id = meta.track_id.clone();
+                        last_url = meta.url.clone();
                     }
                 }
             }

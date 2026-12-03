@@ -53,6 +53,46 @@ pub fn kitty_text_sizing() -> bool {
     KITTY_TEXT_SIZING.get().copied().unwrap_or(false)
 }
 
+/// Image protocol and cell size in pixels, found by `detect_terminal`, for the cover art.
+static IMAGE_SUPPORT: OnceLock<ImageSupport> = OnceLock::new();
+type ImageSupport = (
+    Option<ratatui_image::picker::ProtocolType>,
+    Option<(u16, u16)>,
+);
+
+/// The terminal's image protocol (None: unknown) and cell size in pixels, if it said.
+pub fn image_support() -> ImageSupport {
+    IMAGE_SUPPORT.get().copied().unwrap_or((None, None))
+}
+
+/// Read the image protocol and cell size from the replies. ratatui-image's own probe is
+/// not used: where the terminal never answers (tmux), its reader thread stays blocked
+/// on stdin and swallows every key.
+fn parse_image_support(replies: &str) -> ImageSupport {
+    use ratatui_image::picker::ProtocolType;
+    // Device attributes, e.g. ESC [ ? 62 ; 4 ; 22 c: attribute 4 is sixel graphics
+    let sixel = replies.rfind("\x1b[?").is_some_and(|start| {
+        let attrs = &replies[start + 3..];
+        attrs
+            .find('c')
+            .is_some_and(|end| attrs[..end].split(';').any(|a| a == "4"))
+    });
+    let protocol = if replies.contains("\x1b_Gi=31;OK") {
+        Some(ProtocolType::Kitty)
+    } else if sixel {
+        Some(ProtocolType::Sixel)
+    } else {
+        None
+    };
+    // Reply to CSI 16 t: ESC [ 6 ; height ; width t
+    let cell = replies.split("\x1b[6;").nth(1).and_then(|rest| {
+        let (h, rest) = rest.split_once(';')?;
+        let w = rest.split('t').next()?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    });
+    (protocol, cell.filter(|&(w, h)| w > 0 && h > 0))
+}
+
 /// Read a kitty version from the reply to XTVERSION, e.g. `ESC P >| kitty(0.47.1) ESC \`.
 fn kitty_version(replies: &str) -> Option<(u32, u32)> {
     let version = replies.split("kitty(").nth(1)?.split(')').next()?;
@@ -236,6 +276,9 @@ pub fn detect_terminal() {
     log::info!("Terminal colours: {:?}", colors);
     set_terminal_colors(colors);
     let _ = KITTY_TEXT_SIZING.set(kitty_version(&replies).is_some_and(|v| v >= (0, 40)));
+    let images = parse_image_support(&replies);
+    log::info!("Terminal images: {:?}", images);
+    let _ = IMAGE_SUPPORT.set(images);
 }
 
 /// Ask the terminal for its colours again, as its theme may have changed. Must run
@@ -268,6 +311,8 @@ fn query_terminal() -> String {
     }
     // The terminal's name and version
     query.push_str("\x1b[>0q");
+    // Kitty graphics support, and the cell size in pixels (for the cover art)
+    query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t");
     // Every terminal answers the device attributes query, and answers in order:
     // its reply marks the end of the other replies.
     query.push_str("\x1b[c");
@@ -441,5 +486,23 @@ mod tests {
         assert_eq!(kitty_version("\x1bP>|kitty(0.47.1)\x1b\\"), Some((0, 47)));
         assert_eq!(kitty_version("\x1bP>|WezTerm 20240203\x1b\\"), None);
         assert!(kitty_version("\x1bP>|kitty(0.39.1)\x1b\\").unwrap() < (0, 40));
+    }
+
+    #[test]
+    fn image_support_is_read_from_the_replies() {
+        use ratatui_image::picker::ProtocolType;
+        let kitty = "\x1bP>|kitty(0.47.1)\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[?62;52;c";
+        assert_eq!(
+            parse_image_support(kitty),
+            (Some(ProtocolType::Kitty), Some((10, 20)))
+        );
+        let sixel = "\x1b[?65;1;4;22c";
+        assert_eq!(
+            parse_image_support(sixel),
+            (Some(ProtocolType::Sixel), None)
+        );
+        // tmux: no graphics reply, and attribute 4 is not a sixel claim inside 64
+        assert_eq!(parse_image_support("\x1b[?1;2;64c"), (None, None));
+        assert_eq!(parse_image_support(""), (None, None));
     }
 }

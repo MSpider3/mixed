@@ -5,6 +5,37 @@ All notable changes to the **mixed** music player will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-03
+
+### Added
+- **Opus playback**: `.opus` files and Opus in `.webm` now play. The audio library `mixed` uses has no Opus decoder, so the reference libopus decoder is built in (compiled from source, no system library needed).
+- **More lyrics services**: KuGou, Apple Music and QQ Music (through LyricsPlus and Better Lyrics), YouTube Music's own lyrics for YouTube tracks, and Genius. All services are asked at the same time and the best match is used: word-synced before line-synced before plain text.
+- **Uncensored lyrics**: words masked as `f***` are filled in from Genius. Each hidden word is found by the words around it, so this works with syllable-timed lyrics and with lines that differ by an ad-lib; when Genius is unclear, the mask is kept.
+- **Lyrics view**: word-synced lyrics fill word by word as they are sung, the current line stays centred, dots count down through instrumental gaps, and the header names the lyrics' source and sync level.
+- **Lyrics timing**: `,` / `.` show the synced lyrics 0.1 s earlier / later; the offset is kept for the track.
+- **Narrow terminals**: `mixed` works from 50 columns (was 90). Below 90 columns the cover is hidden and a one-line "now playing" sits above the footer; the footer tabs shorten to fit.
+- **Spotify stall recovery**: when Spotify sends no audio for 20 s while playing, the track reloads at the same position; after three failed tries an error is shown instead of silence.
+
+### Changed
+- **Library folders**: `→` (or `Space`) opens an album, playlist or folder and `←` goes back; `Enter` queues all its tracks (again: takes them out).
+- **Queue order**: the queue lists tracks in the order they will play (after "play next" and shuffle); the cursor, reordering and scrollbar follow it.
+- **Durations** show seconds (`47 s`, `1 min 48 s`).
+- **Lower CPU use**: the screen is redrawn for lyrics only while they animate, the queue panel no longer walks the whole queue on every frame, the spectrum is not computed while paused, and cover art is decoded off the UI thread.
+
+### Fixed
+- **Keys in tmux**: every key was ignored inside tmux, because the cover-art terminal probe kept reading the keyboard.
+- **Left and right channels**: could swap after seeking in some files.
+- **Playback errors**: a missing audio device or a file that cannot be decoded is reported instead of failing silently; rapid skips load only the last track.
+- **Play now** (`Alt+Enter`) on a queued track jumps to it instead of taking it out of the queue.
+- **Spotify and YouTube sessions**: expired tokens are refreshed (also after a 401), YouTube paging past the first page works, and a folder whose pages failed part-way is fetched again next time.
+- **YouTube cache**: cut-off downloads no longer make the cache delete every saved track, and playing a cached track counts as using it.
+- **Lyrics**: one failing service no longer makes every play search again; choosing other lyrics resets the timing offset; LRC offsets, byte-order marks and empty lines are read correctly.
+- **MPRIS**: seeking and quitting are reported to media controls.
+- **Config**: a broken `config.json` is kept as `config.json.bad` and a message says so; `--dir` and `--play` paths must exist.
+- **Notifications**: track titles are shown as plain text.
+
+---
+
 ## [1.8.1] - 2026-10-31
 
 ### Fixed

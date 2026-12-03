@@ -81,9 +81,7 @@ async fn fetch(
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
+    let status = response.status();
     // "bytes 0-524287/2559471"
     let total = response
         .headers()
@@ -92,7 +90,28 @@ async fn fetch(
         .and_then(|v| v.rsplit('/').next())
         .and_then(|v| v.parse().ok());
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    check_range(status.as_u16(), bytes.len() as u64, start, end, total)?;
     Ok((bytes.to_vec(), total))
+}
+
+/// A range answer is usable only as a 206 carrying exactly the bytes asked for
+/// (fewer at the end of the file); a 200 is the whole file, a short body is cut off.
+fn check_range(
+    status: u16,
+    got: u64,
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+) -> Result<(), String> {
+    if status != 206 {
+        return Err(format!("HTTP {status}"));
+    }
+    let last = total.map_or(end, |t| end.min(t.saturating_sub(1)));
+    let expected = last + 1 - start.min(last + 1);
+    if got != expected {
+        return Err(format!("short answer: {got} of {expected} bytes"));
+    }
+    Ok(())
 }
 
 async fn fetch_with_retries(
@@ -283,6 +302,15 @@ mod tests {
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn only_complete_206_answers_are_accepted() {
+        assert!(check_range(206, 100, 0, 99, Some(1000)).is_ok());
+        // Last piece, asked past the end
+        assert!(check_range(206, 40, 960, 1023, Some(1000)).is_ok());
+        assert!(check_range(200, 1000, 0, 99, Some(1000)).is_err());
+        assert!(check_range(206, 60, 0, 99, Some(1000)).is_err());
     }
 
     #[test]

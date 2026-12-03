@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -8,12 +9,45 @@ use rodio::Source;
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
+
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use symphonia::default::get_probe;
+
+/// symphonia's decoders plus libopus for Opus, which symphonia 0.5 cannot decode.
+fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
+    static CODECS: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> =
+        std::sync::OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = symphonia::core::codecs::CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
+
+/// Where a source reports that it stopped on an error rather than at the end of the track.
+pub type SourceError = Arc<Mutex<Option<String>>>;
+
+/// Frames between where a seek was asked to land and where the format reader put us.
+fn frames_to_discard(
+    required_ts: u64,
+    actual_ts: u64,
+    time_base: Option<TimeBase>,
+    sample_rate: u32,
+) -> u64 {
+    let delta = required_ts.saturating_sub(actual_ts);
+    match time_base {
+        Some(tb) => {
+            let t = tb.calc_time(delta);
+            ((t.seconds as f64 + t.frac) * f64::from(sample_rate)).round() as u64
+        }
+        None => delta,
+    }
+}
 
 /// Custom MediaSource wrapper that preserves the stream's exact byte length
 /// so Symphonia container probes (like ISO MP4/M4A, FLAC, WAV) never fail with Unseekable.
@@ -61,9 +95,24 @@ pub struct SymphoniaSource {
     current_spec: Option<SignalSpec>,
     sample_buf: Vec<f32>,
     sample_idx: usize,
+    time_base: Option<TimeBase>,
+    /// Samples still to drop after a seek that landed before the target.
+    skip_samples: usize,
+    error: SourceError,
 }
 
 impl SymphoniaSource {
+    /// The slot this source writes to when it stops on an error.
+    pub fn error_slot(&self) -> SourceError {
+        self.error.clone()
+    }
+
+    fn fail(&self, message: String) {
+        if let Ok(mut slot) = self.error.lock() {
+            slot.get_or_insert(message);
+        }
+    }
+
     /// Opens an audio file at `path`, automatically detecting its format with
     /// extension hints, and preparing the decoder.
     pub fn open_file(path: &str) -> Result<Self, String> {
@@ -168,7 +217,7 @@ impl SymphoniaSource {
                 None
             };
 
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| format!("Failed to instantiate codec decoder: {}", e))?;
 
@@ -183,6 +232,9 @@ impl SymphoniaSource {
             current_spec: None,
             sample_buf: Vec::new(),
             sample_idx: 0,
+            time_base,
+            skip_samples: 0,
+            error: SourceError::default(),
         };
 
         // Pre-decode the first audio packet so that sample_rate and channels
@@ -225,21 +277,31 @@ impl SymphoniaSource {
                                 conv.copy_interleaved_ref(decoded);
                                 self.sample_buf.clear();
                                 self.sample_buf.extend_from_slice(conv.samples());
-                                self.sample_idx = 0;
-                                return !self.sample_buf.is_empty();
+                                self.sample_idx = self.skip_samples.min(self.sample_buf.len());
+                                self.skip_samples -= self.sample_idx;
+                                if self.sample_idx == self.sample_buf.len() {
+                                    // The whole packet lies before the seek target
+                                    continue;
+                                }
+                                return true;
                             }
                         }
                         Err(Error::DecodeError(_)) => {
                             // Non-fatal frame decode error: skip to next packet
                             continue;
                         }
-                        Err(_) => {
+                        Err(e) => {
                             // Fatal decoder error
+                            self.fail(format!("Decoding failed: {e}"));
                             return false;
                         }
                     }
                 }
                 Err(Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return false;
+                }
+                Err(Error::IoError(e)) => {
+                    self.fail(format!("Reading the audio failed: {e}"));
                     return false;
                 }
                 Err(_) => {
@@ -303,15 +365,104 @@ impl Source for SymphoniaSource {
         };
 
         match self.format.seek(SeekMode::Accurate, seek_to) {
-            Ok(_) => {
+            Ok(seeked) => {
                 self.decoder.reset();
                 self.sample_buf.clear();
                 self.sample_idx = 0;
+                // Accurate seeks can land on an earlier packet: drop the lead-in
+                let frames = frames_to_discard(
+                    seeked.required_ts,
+                    seeked.actual_ts,
+                    self.time_base,
+                    self.sample_rate,
+                );
+                self.skip_samples = frames as usize * usize::from(self.channels);
                 Ok(())
             }
             Err(_) => Err(SeekError::NotSupported {
                 underlying_source: "symphonia",
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_lead_in_is_converted_to_frames() {
+        let tb = Some(TimeBase::new(1, 44100));
+        assert_eq!(frames_to_discard(44100, 43000, tb, 44100), 1100);
+        // A reader that landed at or after the target discards nothing
+        assert_eq!(frames_to_discard(100, 200, tb, 44100), 0);
+        // Time base in milliseconds, 48 kHz audio
+        let ms = Some(TimeBase::new(1, 1000));
+        assert_eq!(frames_to_discard(2000, 1000, ms, 48000), 48000);
+    }
+
+    /// A stereo WAV with a tone on the left channel and silence on the right.
+    fn left_only_wav(path: &Path) {
+        let (rate, frames) = (44_100u32, 44_100u32 * 3);
+        let data_len = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            let left = ((t * 440.0 * std::f32::consts::TAU).sin() * 16_000.0) as i16;
+            wav.extend_from_slice(&left.to_le_bytes());
+            wav.extend_from_slice(&0i16.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    /// After seeks to odd positions the tone must still come out on the left only.
+    fn assert_left_stays_left(path: &Path) {
+        let mut source = SymphoniaSource::open_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(source.channels(), 2, "{}", path.display());
+        for ms in [0u64, 333, 1_001, 777, 1_234, 2_009, 50] {
+            source.try_seek(Duration::from_millis(ms)).unwrap();
+            let samples: Vec<f32> = source.by_ref().skip(4_000).take(8_000).collect();
+            assert_eq!(samples.len(), 8_000, "{} at {ms} ms", path.display());
+            let energy = |channel: usize| -> f32 {
+                samples
+                    .iter()
+                    .skip(channel)
+                    .step_by(2)
+                    .map(|s| s.abs())
+                    .sum()
+            };
+            let (left, right) = (energy(0), energy(1));
+            assert!(
+                right < left * 0.05,
+                "{} at {ms} ms: left {left}, right {right}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn seeking_keeps_the_left_channel_on_the_left() {
+        let path = std::env::temp_dir().join(format!("mixed_left_{}.wav", std::process::id()));
+        left_only_wav(&path);
+        assert_left_stays_left(&path);
+        std::fs::remove_file(&path).ok();
+        // Other formats, made from that file (e.g. with ffmpeg): MIXED_LR_FILES=a.opus:b.mp3
+        if let Ok(files) = std::env::var("MIXED_LR_FILES") {
+            for file in files.split(':').filter(|f| !f.is_empty()) {
+                assert_left_stays_left(Path::new(file));
+            }
         }
     }
 }

@@ -86,7 +86,11 @@ impl Credentials {
             Ok(creds) => creds,
             Err(e) => {
                 log::error!("{}", e);
-                eprintln!("[mixed] Warning: {}", e);
+                // Keep what is there: the next save would replace it
+                let path = credentials_path();
+                if path.exists() {
+                    let _ = fs::copy(&path, path.with_extension("json.bad"));
+                }
                 Self::default()
             }
         }
@@ -152,9 +156,20 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // NTFS or FAT (e.g. TMPDIR on such a drive) cannot hold a mode at all
+            let probe = path.with_file_name("mixed_test_mode_probe");
+            fs::write(&probe, "").expect("probe file");
+            let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+            let modes_work =
+                fs::metadata(&probe).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600);
+            let _ = fs::remove_file(&probe);
             let metadata = fs::metadata(&path).expect("File must exist");
             let mode = metadata.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "credentials.json must have mode 0600");
+            if modes_work {
+                assert_eq!(mode, 0o600, "credentials.json must have mode 0600");
+            } else {
+                eprintln!("skipped the mode check: this file system has no Unix permissions");
+            }
         }
 
         let loaded = Credentials::load();

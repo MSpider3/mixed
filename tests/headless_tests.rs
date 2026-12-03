@@ -864,7 +864,7 @@ fn test_mixed_trackref_playlist_and_queue_rendering() {
     playlist.add(id_yt.clone(), meta_yt);
 
     assert_eq!(playlist.len(), 3);
-    assert_eq!(playlist.total_duration_secs(), 690);
+    assert_eq!(playlist.queue_view(false).secs_before.last(), Some(&690));
     assert!(playlist.entry_ids.contains(&id_local));
     assert!(playlist.entry_ids.contains(&id_spotify));
     assert!(playlist.entry_ids.contains(&id_yt));
@@ -881,7 +881,7 @@ fn test_mixed_trackref_playlist_and_queue_rendering() {
 
     // Visual items: verify folder header appears only for local track with parent
     {
-        let items = playlist.get_visual_items(true, false);
+        let items = playlist.get_visual_items(true);
         let mut header_names = Vec::new();
         for item in items.iter() {
             if let mixed::data::playlist::QueueVisualItem::Header { name } = item {
@@ -2196,7 +2196,7 @@ fn test_help_filter_and_search_groups_follow_their_keys() {
         mixed::data::library::LibraryEntry::Directory {
             name: "Folder".into(),
             path: "/mock/folder".into(),
-            children: Vec::new(),
+            children: Default::default(),
         },
         mixed::data::library::LibraryEntry::Track {
             name: "Song".into(),
@@ -2258,4 +2258,23 @@ fn test_radio_tracks_play_after_the_current_one() {
     assert_eq!(order, ["a", "x", "y", "b"]);
     assert_eq!(app.playlist.len(), 4, "the seed is not queued twice");
     assert!(app.status_msg.as_deref().unwrap_or("").contains("2 tracks"));
+}
+
+#[test]
+fn lowercase_letter_with_shift_is_the_uppercase_key() {
+    let mut config = AppConfig::load();
+    config.music_dir = Some(std::env::temp_dir().to_string_lossy().into_owned());
+    let (mpris_cmd_tx, _mpris_cmd_rx) = crossbeam_channel::bounded(100);
+    let (vis_wake_tx, _vis_wake_rx) = crossbeam_channel::bounded(1);
+    let mut app = App::new(config, mpris_cmd_tx, vis_wake_tx);
+    app.player_loading = false;
+    app.awaiting_dir_input = false;
+    app.stopped = false;
+
+    let mut key = create_key_event(KeyCode::Char('s'));
+    key.modifiers = KeyModifiers::SHIFT;
+    events::handle_key(&mut app, key);
+
+    assert!(app.stopped, "Shift+s must stop, not toggle shuffle");
+    assert!(!app.playlist.shuffle);
 }

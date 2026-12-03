@@ -12,6 +12,9 @@ pub const MAX_TOTAL_LYRIC_LINES: usize = 20_000;
 pub struct WordTimestamp {
     pub time_secs: f64,
     pub word: String,
+    /// Start time and character count of each syllable, when the word is timed by
+    /// syllable (two or more); empty otherwise.
+    pub parts: Vec<(f64, usize)>,
 }
 
 /// Complete lyrics data for a track.
@@ -94,7 +97,8 @@ pub fn load_lyrics_from_metadata(audio_path: &Path) -> Option<LyricsData> {
 fn is_metadata_tag(line: &str) -> bool {
     let lower = line.to_lowercase();
     [
-        "[ar:", "[ti:", "[al:", "[by:", "[offset:", "[re:", "[ve:", "[length:", "[id:", "[la:",
+        "[src:", "[ar:", "[ti:", "[al:", "[by:", "[offset:", "[re:", "[ve:", "[length:", "[id:",
+        "[la:",
     ]
     .iter()
     .any(|tag| lower.starts_with(tag))
@@ -136,6 +140,8 @@ pub fn parse_lyrics_text(content: &str) -> Option<Lyrics> {
 
 /// Parse LRC file content into structured lyrics data with full word-by-word timestamp support.
 pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
+    let content = content.trim_start_matches('\u{feff}');
+    let offset_secs = lrc_offset_secs(content);
     let mut lines: Vec<LrcLine> = Vec::new();
     let mut word_timestamps: Vec<Vec<WordTimestamp>> = Vec::new();
 
@@ -180,10 +186,7 @@ pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
         let default_time = timestamps[0];
         let (clean_text, words) = parse_line_tokens(rem, default_time);
 
-        if clean_text.is_empty() && words.is_empty() {
-            continue;
-        }
-
+        // An empty timed line is kept: the view shows it as a gap
         for ts in timestamps {
             if lines.len() >= MAX_TOTAL_LYRIC_LINES {
                 break;
@@ -204,13 +207,59 @@ pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
     let mut combined: Vec<_> = lines.into_iter().zip(word_timestamps).collect();
     combined.sort_by(|a, b| a.0.time_secs.total_cmp(&b.0.time_secs));
 
-    let (sorted_lines, sorted_words): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    let (mut sorted_lines, mut sorted_words): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    if offset_secs != 0.0 {
+        let shift = |t: f64| (t - offset_secs).max(0.0);
+        for line in &mut sorted_lines {
+            line.time_secs = shift(line.time_secs);
+        }
+        for word in sorted_words.iter_mut().flatten() {
+            word.time_secs = shift(word.time_secs);
+            for part in &mut word.parts {
+                part.0 = shift(part.0);
+            }
+        }
+    }
 
     Some(LyricsData {
         is_timed: true,
         lines: sorted_lines,
         word_timestamps: sorted_words,
     })
+}
+
+/// The `[offset:+/-ms]` tag of LRC text in seconds. A positive offset shows the
+/// lyrics earlier, so line times are reduced by it.
+fn lrc_offset_secs(content: &str) -> f64 {
+    content
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let head = l.get(..8)?;
+            head.eq_ignore_ascii_case("[offset:")
+                .then(|| l[8..].split(']').next()?.trim().parse::<f64>().ok())?
+        })
+        .next()
+        .map_or(0.0, |ms| ms / 1000.0)
+}
+
+/// A finished word; keeps its syllable timing only when it has two or more.
+fn finish_word(
+    word: String,
+    time_secs: f64,
+    parts: &mut Vec<(f64, usize)>,
+    last_tag: Option<f64>,
+    part_chars: usize,
+) -> WordTimestamp {
+    if !parts.is_empty() && part_chars > 0 {
+        parts.push((last_tag.unwrap_or(time_secs), part_chars));
+    }
+    let parts = std::mem::take(parts);
+    WordTimestamp {
+        time_secs,
+        word,
+        parts: if parts.len() >= 2 { parts } else { Vec::new() },
+    }
 }
 
 /// Tokenizes a line body to extract word-level timestamps and strip raw timestamp tags.
@@ -222,8 +271,12 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
     let mut has_explicit_word_ts = false;
 
     let mut current_word = String::new();
-    let mut current_word_time: Option<f64> = None;
-    let mut pending_time: Option<f64> = None;
+    // Start of the word being read, of its current syllable, and the characters of
+    // that syllable read so far
+    let mut word_start: Option<f64> = None;
+    let mut last_tag: Option<f64> = None;
+    let mut part_chars = 0usize;
+    let mut parts: Vec<(f64, usize)> = Vec::new();
 
     let chars: Vec<char> = line_body.chars().collect();
     let len = chars.len();
@@ -254,11 +307,14 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
 
                 if let Some(ts) = parse_timestamp(trimmed_tag) {
                     has_explicit_word_ts = true;
-                    if current_word_time.is_none() {
-                        current_word_time = Some(ts);
-                    } else {
-                        pending_time = Some(ts);
+                    if current_word.is_empty() {
+                        word_start = Some(ts);
+                    } else if part_chars > 0 {
+                        // A tag inside a word starts its next syllable
+                        parts.push((last_tag.unwrap_or(ts), part_chars));
+                        part_chars = 0;
                     }
+                    last_tag = Some(ts);
                     i = j + 1;
                     continue;
                 } else if trimmed_tag.starts_with("\\k")
@@ -276,20 +332,22 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
         if ch.is_whitespace() {
             current_word.push(ch);
             clean_text.push(ch);
-            let w_time = current_word_time
-                .or(pending_time)
-                .unwrap_or(line_start_time);
             if !current_word.trim().is_empty() {
-                words.push(WordTimestamp {
-                    time_secs: w_time,
-                    word: current_word.clone(),
-                });
+                words.push(finish_word(
+                    std::mem::take(&mut current_word),
+                    word_start.or(last_tag).unwrap_or(line_start_time),
+                    &mut parts,
+                    last_tag,
+                    part_chars,
+                ));
             }
             current_word.clear();
-            current_word_time = pending_time.take();
+            word_start = None;
+            part_chars = 0;
         } else {
             current_word.push(ch);
             clean_text.push(ch);
+            part_chars += 1;
         }
 
         i += 1;
@@ -297,13 +355,14 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
 
     // Flush trailing word
     if !current_word.trim().is_empty() {
-        let w_time = current_word_time
-            .or(pending_time)
-            .unwrap_or(line_start_time);
-        words.push(WordTimestamp {
-            time_secs: w_time,
-            word: current_word,
-        });
+        let w_time = word_start.or(last_tag).unwrap_or(line_start_time);
+        words.push(finish_word(
+            current_word,
+            w_time,
+            &mut parts,
+            last_tag,
+            part_chars,
+        ));
     }
 
     if !has_explicit_word_ts {
@@ -325,6 +384,18 @@ pub fn parse_line_tokens(line_body: &str, line_start_time: f64) -> (String, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_offset_bom_and_empty_timed_lines() {
+        let lrc = "\u{feff}[offset:+500]\n[00:01.00]one\n[00:02.00]\n[00:03.00]<00:03.00>two\n";
+        let data = parse_lrc_content(lrc).unwrap();
+        let times: Vec<_> = data.lines.iter().map(|l| l.time_secs).collect();
+        assert_eq!(times, vec![0.5, 1.5, 2.5]);
+        assert_eq!(data.lines[1].text, "");
+        assert_eq!(data.word_timestamps[2][0].time_secs, 2.5);
+        let late = parse_lrc_content("[offset:-1000]\n[00:01.00]x").unwrap();
+        assert_eq!(late.lines[0].time_secs, 2.0);
+    }
 
     #[test]
     fn test_parse_enhanced_lrc_standard() {
