@@ -123,6 +123,10 @@ pub struct App {
     /// The help view's filter, while one is typed or kept.
     pub help_filter: String,
     pub help_filtering: bool,
+    /// First line of the help view that is shown, and the most it can be
+    /// (set by the drawing, which knows the height).
+    pub help_scroll: usize,
+    pub help_scroll_max: std::cell::Cell<usize>,
     /// Format and quality of the playing audio, e.g. "FLAC · 16-bit · 44.1 kHz".
     pub audio_summary: Option<String>,
 
@@ -307,6 +311,8 @@ impl App {
             search_scope: None,
             help_filter: String::new(),
             help_filtering: false,
+            help_scroll: 0,
+            help_scroll_max: std::cell::Cell::new(0),
             audio_summary: None,
             current_lyrics: None,
             current_plain_lyrics: None,

@@ -144,10 +144,10 @@ For detailed instructions on configuring streaming sources, see the dedicated gu
 You can download the pre-compiled binary for your system from the **[Releases](../../releases)** page.
 
 #### Linux (x86_64)
-1. Download `mixed-v1.9.0-x86_64-unknown-linux-gnu.tar.gz`.
+1. Download `mixed-v1.9.1-x86_64-unknown-linux-gnu.tar.gz`.
 2. Extract the archive:
    ```bash
-   tar -xzf mixed-v1.9.0-x86_64-unknown-linux-gnu.tar.gz
+   tar -xzf mixed-v1.9.1-x86_64-unknown-linux-gnu.tar.gz
    ```
 3. Move the `mixed` binary to your system PATH (e.g. `/usr/local/bin`):
    ```bash
@@ -156,10 +156,10 @@ You can download the pre-compiled binary for your system from the **[Releases](.
 4. Run the player by typing `mixed` in your terminal.
 
 #### macOS (Apple Silicon or Intel)
-1. Download either `mixed-v1.9.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `mixed-v1.9.0-x86_64-apple-darwin.tar.gz` (Intel).
+1. Download either `mixed-v1.9.1-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `mixed-v1.9.1-x86_64-apple-darwin.tar.gz` (Intel).
 2. Extract the archive:
    ```bash
-   tar -xzf mixed-v1.9.0-*.tar.gz
+   tar -xzf mixed-v1.9.1-*.tar.gz
    ```
 3. Move `mixed` to a directory in your PATH (e.g. `/usr/local/bin`):
    ```bash
@@ -171,7 +171,7 @@ You can download the pre-compiled binary for your system from the **[Releases](.
    ```
 
 #### Windows (x86_64)
-1. Download `mixed-v1.9.0-x86_64-pc-windows-msvc.zip`.
+1. Download `mixed-v1.9.1-x86_64-pc-windows-msvc.zip`.
 2. Extract the `.zip` file.
 3. Move `mixed.exe` to a folder of your choice and run it in a terminal emulator (Windows Terminal, PowerShell, or Command Prompt).
 
@@ -232,6 +232,7 @@ mixed --play /path/to/song.flac
 | `Ctrl+4` / `Alt+4` | Switch to Unified Queue (all sources) | Sources |
 | `Tab` / `Shift+Tab` | Cycle active panel / view | Navigation |
 | `k` / `j` / `↑` / `↓` | Scroll / Navigate list items | Navigation |
+| `PgUp` / `PgDn`, `Home` / `End` | Scroll the help a page, or to its top / bottom | Help |
 | `q` / `Ctrl+C` | Quit / Graceful Exit | System |
 | `Esc` | Back to the queue view | Navigation |
 | `Space` / `p` | Play / Pause toggle (starts the track again after a stop) | Playback |

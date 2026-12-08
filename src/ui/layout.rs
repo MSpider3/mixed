@@ -59,7 +59,7 @@ fn render_instructions(f: &mut Frame, area: Rect, app: &App) {
         ActivePanel::Help if app.help_filtering => {
             &[("type", "filter"), ("Enter", "keep"), ("Esc", "clear")]
         }
-        ActivePanel::Help => &[("/", "filter"), ("Esc", "back")],
+        ActivePanel::Help => &[("↑↓ PgUp PgDn", "scroll"), ("/", "filter"), ("Esc", "back")],
     };
     let mut spans = Vec::new();
     let mut used = 0;
@@ -1941,6 +1941,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("q / Ctrl+C", "Quit application"),
             ("Esc", "Back to the queue view"),
             ("/ (Help)", "Filter this list of keys"),
+            ("PgUp / PgDn", "Scroll this list a page (Home / End: top / bottom)"),
         ],
     ),
     (
@@ -1998,7 +1999,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Mouse Interaction",
         &[
             ("Left Click", "Select item / Play (double-click) / Seek progress / Mini-controls / Search artist & song"),
-            ("Scroll Wheel", "Scroll Library, Queue, Search, or Lyrics smoothly"),
+            ("Scroll Wheel", "Scroll Library, Queue, Search, Lyrics or Help"),
         ],
     ),
 ];
@@ -2056,8 +2057,8 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
             format!("  ── {} ──", section),
             Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
         )));
-        // 2 + 14 + 4 cells come before the description
-        let room = (area.width as usize).saturating_sub(20);
+        // 2 + 14 + 4 cells come before the description, and 1 after it for the scrollbar
+        let room = (area.width as usize).saturating_sub(21);
         for (key, what) in matching {
             let what = fit(what, room);
             help_text.push(Line::from(vec![
@@ -2076,8 +2077,16 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
         )));
     }
 
-    let widget = Paragraph::new(help_text).alignment(ratatui::layout::Alignment::Left);
+    // Lines are cut to the width above, so each is one row
+    let (total, visible) = (help_text.len(), area.height as usize);
+    let max = total.saturating_sub(visible);
+    app.help_scroll_max.set(max);
+    let offset = app.help_scroll.min(max);
+    let widget = Paragraph::new(help_text)
+        .alignment(ratatui::layout::Alignment::Left)
+        .scroll((offset as u16, 0));
     f.render_widget(widget, area);
+    render_scrollbar(f, area, total, visible, offset);
 }
 
 // ─── Directory Input (First Run) ───────────────────────────────────────────

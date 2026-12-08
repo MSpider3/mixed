@@ -159,6 +159,7 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
             _ => false,
         };
         if typed {
+            app.help_scroll = 0;
             app.refresh_needed = true;
             return false;
         }
@@ -283,6 +284,16 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         // Navigation
         KeyCode::Up | KeyCode::Char('k') => scroll_up(app),
         KeyCode::Down | KeyCode::Char('j') => scroll_down(app),
+        KeyCode::PageUp if app.active_panel == ActivePanel::Help => {
+            app.help_scroll = app.help_scroll.saturating_sub(HELP_PAGE);
+        }
+        KeyCode::PageDown if app.active_panel == ActivePanel::Help => {
+            app.help_scroll = (app.help_scroll + HELP_PAGE).min(app.help_scroll_max.get());
+        }
+        KeyCode::Home if app.active_panel == ActivePanel::Help => app.help_scroll = 0,
+        KeyCode::End if app.active_panel == ActivePanel::Help => {
+            app.help_scroll = app.help_scroll_max.get();
+        }
         KeyCode::Enter => {
             if key.modifiers.contains(event::KeyModifiers::SHIFT) {
                 handle_play_next(app);
@@ -505,6 +516,9 @@ fn handle_dir_input(app: &mut App, key: event::KeyEvent) -> bool {
     false
 }
 
+/// Lines moved by PageUp / PageDown in the help view
+const HELP_PAGE: usize = 10;
+
 fn scroll_up(app: &mut App) {
     match app.active_panel {
         ActivePanel::Queue => {
@@ -539,12 +553,14 @@ fn scroll_up(app: &mut App) {
         ActivePanel::NowPlaying if app.show_full_lyrics && app.lyrics_scroll > 0 => {
             app.lyrics_scroll -= 1;
         }
+        ActivePanel::Help => app.help_scroll = app.help_scroll.saturating_sub(1),
         _ => {}
     }
 }
 
 fn scroll_down(app: &mut App) {
     match app.active_panel {
+        ActivePanel::Help => app.help_scroll = (app.help_scroll + 1).min(app.help_scroll_max.get()),
         ActivePanel::Queue => {
             app.queue_cursor = app.playlist.neighbor_in_play_order(app.queue_cursor, true);
         }
