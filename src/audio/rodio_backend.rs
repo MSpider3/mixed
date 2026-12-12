@@ -623,6 +623,9 @@ impl RodioBackend {
         }
 
         let duration = Duration::from_millis(pos_ms);
+        // shortcut: rodio 0.20's `Sink::try_seek` waits with no timeout, so a device that
+        // dies during this very seek hangs the player thread; upgrade once rodio's seek can
+        // time out (check 0.21+).
         match self.sink.try_seek(duration) {
             Ok(()) => {
                 self.accumulated_ms = pos_ms;
@@ -733,6 +736,77 @@ mod tests {
         assert_eq!(skip_samples(1, 44100, 2), 88);
         assert_eq!(skip_samples(1000, 48000, 2), 96000);
         assert_eq!(skip_samples(1000, 44100, 6) % 6, 0);
+    }
+
+    /// A backend whose output device is gone (as after `output_lost`).
+    fn backend_without_device() -> RodioBackend {
+        RodioBackend {
+            sink: Sink::new_idle().0,
+            output: None,
+            reopen: Reopen::default(),
+            current_channels: 2,
+            current_sample_rate: 44100,
+            total_duration: None,
+            sample_buffer: crate::audio::viz_source::new_shared_buffer(64),
+            skip_request: Arc::new(AtomicU64::new(0)),
+            accumulated_ms: 0,
+            start_instant: None,
+            is_paused: false,
+            current_path: None,
+            volume: 80,
+            clock_held: false,
+            growing: None,
+            #[cfg(feature = "youtube")]
+            streaming: None,
+            source_error: SourceError::default(),
+        }
+    }
+
+    /// Five seconds of silent 44.1 kHz stereo WAV.
+    fn silent_wav(path: &Path) {
+        let data_len = 44_100u32 * 5 * 4;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0002_0001, 44_100, 44_100 * 4, 0x0010_0004] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn a_track_resumes_with_its_position_pause_and_volume_after_the_device_returns() {
+        // Arrange: a track loaded, paused and moved while there is no device
+        let path = std::env::temp_dir().join(format!("mixed_lost_{}.wav", std::process::id()));
+        silent_wav(&path);
+        let mut backend = backend_without_device();
+        backend.set_volume(35);
+        backend.play(path.to_str().unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            backend.get_position(),
+            Duration::ZERO,
+            "no clock without sound"
+        );
+        backend.pause();
+        backend.seek_to(Duration::from_millis(3000)); // must not wait for the sink
+
+        // Act: the device is back (still none here: the new sink plays nowhere)
+        backend.resume_after_reopen(None);
+
+        // Assert
+        assert_eq!(backend.get_position(), Duration::from_millis(3000));
+        assert!(backend.is_paused);
+        assert_eq!(backend.sink.volume(), 0.35);
+        assert!(!backend.is_finished());
+        backend.resume();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(backend.get_position() > Duration::from_millis(3000));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
