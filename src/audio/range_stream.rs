@@ -19,6 +19,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Attempts per piece before the stream fails.
 const ATTEMPTS: u32 = 3;
+/// Limit for fetching the first piece: the player thread waits for it, answering
+/// no pause, stop or seek meanwhile.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct Shared {
     url: String,
@@ -133,8 +136,12 @@ async fn fetch_with_retries(
 
 impl StreamHandle {
     /// Start fetching `url`. Blocks until the first piece is in, which also tells the
-    /// length. The whole file is saved as `save_to` once fetched.
+    /// length, for at most `OPEN_TIMEOUT`. The whole file is saved as `save_to` once fetched.
     pub fn open(url: &str, save_to: PathBuf) -> Result<Self, String> {
+        Self::open_within(url, save_to, OPEN_TIMEOUT)
+    }
+
+    fn open_within(url: &str, save_to: PathBuf, limit: Duration) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -143,7 +150,11 @@ impl StreamHandle {
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?;
-        let (first, total) = rt.block_on(fetch_with_retries(&client, url, 0, CHUNK - 1))?;
+        // The timer needs the runtime, so it is made inside it
+        let first = rt.block_on(async {
+            tokio::time::timeout(limit, fetch_with_retries(&client, url, 0, CHUNK - 1)).await
+        });
+        let (first, total) = first.map_err(|_| "The YouTube stream did not answer in time")??;
         let len = total.unwrap_or(first.len() as u64);
         if len == 0 {
             return Err("The stream is empty".to_string());
@@ -325,6 +336,18 @@ mod tests {
         assert_eq!(s.next_missing(), Some(1));
         let s = shared(2 * CHUNK, &[0, 1]);
         assert_eq!(s.next_missing(), None);
+    }
+
+    #[test]
+    fn opening_a_stream_that_never_answers_gives_up_in_time() {
+        // Connections are accepted by the system but never answered
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let save_to = std::env::temp_dir().join("mixed-never-answers.webm");
+        let started = std::time::Instant::now();
+        assert!(StreamHandle::open_within(&url, save_to, Duration::from_millis(500)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(OPEN_TIMEOUT < Duration::from_secs(10));
     }
 
     #[test]
