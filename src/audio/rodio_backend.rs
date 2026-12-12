@@ -28,7 +28,61 @@ struct Output {
     mixer: Arc<DynamicMixerController<f32>>,
     /// Set by the error callback: the stream is dead and must be opened again.
     failed: Arc<AtomicBool>,
+    opened: Instant,
+    /// When the device last asked for audio, in ms after `opened`
+    last_pull_ms: Arc<AtomicU64>,
     _stream: rodio::cpal::Stream,
+}
+
+/// A device that has not asked for audio for this long is gone, even without an
+/// error: after a PipeWire restart cpal waits on the old server forever. It asks
+/// every few ms, paused or not.
+const OUTPUT_SILENT_LIMIT: Duration = Duration::from_secs(2);
+
+fn went_silent(opened: Instant, last_pull_ms: u64, now: Instant) -> bool {
+    let since_open = now.saturating_duration_since(opened).as_millis() as u64;
+    since_open > last_pull_ms + OUTPUT_SILENT_LIMIT.as_millis() as u64
+}
+
+impl Output {
+    fn dead(&self, now: Instant) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return true;
+        }
+        let silent = went_silent(self.opened, self.last_pull_ms.load(Ordering::Relaxed), now);
+        if silent {
+            log::error!("Audio output stopped asking for audio");
+        }
+        silent
+    }
+}
+
+/// How often a seek that the device has not applied yet checks that the device lives
+const SEEK_POLL: Duration = Duration::from_millis(50);
+
+/// rodio 0.20's `Sink::try_seek` waits, with no timeout, for the device to apply the
+/// seek, so it runs on a helper thread while this one watches `gone`. None: the device
+/// is gone and the seek was dropped.
+fn seek_unless_gone(
+    sink: &Arc<Sink>,
+    pos: Duration,
+    mut gone: impl FnMut() -> bool,
+) -> Option<Result<(), rodio::source::SeekError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let helper_sink = sink.clone();
+    // shortcut: when the device dies mid-seek this helper stays blocked for good (one
+    // idle thread per such failure); drop the helper once rodio's seek can time out (0.21+).
+    std::thread::spawn(move || {
+        let _ = tx.send(helper_sink.try_seek(pos));
+    });
+    loop {
+        match rx.recv_timeout(SEEK_POLL) {
+            Ok(answer) => return Some(answer),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if gone() => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(Ok(())),
+        }
+    }
 }
 
 /// Paces the attempts to open the output device again after it failed.
@@ -96,18 +150,21 @@ fn open_stream(
     let (mixer, rx) = rodio::dynamic_mixer::mixer::<f32>(config.channels(), config.sample_rate().0);
     let failed = Arc::new(AtomicBool::new(false));
     let on_error = on_stream_error(failed.clone());
+    let opened = Instant::now();
+    let last_pull_ms = Arc::new(AtomicU64::new(0));
+    let pulled = (opened, last_pull_ms.clone());
     let stream_config = config.config();
     let stream = match config.sample_format() {
-        F::F32 => build_stream::<f32>(device, &stream_config, rx, on_error),
-        F::F64 => build_stream::<f64>(device, &stream_config, rx, on_error),
-        F::I8 => build_stream::<i8>(device, &stream_config, rx, on_error),
-        F::I16 => build_stream::<i16>(device, &stream_config, rx, on_error),
-        F::I32 => build_stream::<i32>(device, &stream_config, rx, on_error),
-        F::I64 => build_stream::<i64>(device, &stream_config, rx, on_error),
-        F::U8 => build_stream::<u8>(device, &stream_config, rx, on_error),
-        F::U16 => build_stream::<u16>(device, &stream_config, rx, on_error),
-        F::U32 => build_stream::<u32>(device, &stream_config, rx, on_error),
-        F::U64 => build_stream::<u64>(device, &stream_config, rx, on_error),
+        F::F32 => build_stream::<f32>(device, &stream_config, rx, on_error, pulled),
+        F::F64 => build_stream::<f64>(device, &stream_config, rx, on_error, pulled),
+        F::I8 => build_stream::<i8>(device, &stream_config, rx, on_error, pulled),
+        F::I16 => build_stream::<i16>(device, &stream_config, rx, on_error, pulled),
+        F::I32 => build_stream::<i32>(device, &stream_config, rx, on_error, pulled),
+        F::I64 => build_stream::<i64>(device, &stream_config, rx, on_error, pulled),
+        F::U8 => build_stream::<u8>(device, &stream_config, rx, on_error, pulled),
+        F::U16 => build_stream::<u16>(device, &stream_config, rx, on_error, pulled),
+        F::U32 => build_stream::<u32>(device, &stream_config, rx, on_error, pulled),
+        F::U64 => build_stream::<u64>(device, &stream_config, rx, on_error, pulled),
         _ => return None,
     }
     .ok()?;
@@ -115,6 +172,8 @@ fn open_stream(
     Some(Output {
         mixer,
         failed,
+        opened,
+        last_pull_ms,
         _stream: stream,
     })
 }
@@ -124,6 +183,7 @@ fn build_stream<T>(
     config: &rodio::cpal::StreamConfig,
     mut rx: DynamicMixer<f32>,
     on_error: impl FnMut(rodio::cpal::StreamError) + Send + 'static,
+    (opened, last_pull_ms): (Instant, Arc<AtomicU64>),
 ) -> Result<rodio::cpal::Stream, rodio::cpal::BuildStreamError>
 where
     T: rodio::cpal::SizedSample + rodio::cpal::FromSample<f32>,
@@ -131,6 +191,7 @@ where
     device.build_output_stream::<T, _, _>(
         config,
         move |data: &mut [T], _| {
+            last_pull_ms.store(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
             for d in data.iter_mut() {
                 *d = rx
                     .next()
@@ -166,7 +227,8 @@ fn skip_samples(ms: u64, sample_rate: u32, channels: u16) -> u64 {
 }
 
 pub struct RodioBackend {
-    sink: Sink,
+    /// Shared with the thread that waits on its seek (see `seek_unless_gone`)
+    sink: Arc<Sink>,
     /// None while the device is lost and not yet opened again.
     output: Option<Output>,
     reopen: Reopen,
@@ -199,7 +261,7 @@ impl RodioBackend {
         let skip_request = Arc::new(AtomicU64::new(0));
 
         Some(Self {
-            sink,
+            sink: Arc::new(sink),
             output: Some(output),
             reopen: Reopen::default(),
             current_channels: 2,
@@ -325,22 +387,18 @@ impl RodioBackend {
 
     /// A sink on the output device, at the current volume. Without a device (it is
     /// being reopened) the sink plays nowhere until `resume_after_reopen` replaces it.
-    fn new_sink(&self) -> Sink {
+    fn new_sink(&self) -> Arc<Sink> {
         let (sink, queue) = Sink::new_idle();
         if let Some(output) = &self.output {
             output.mixer.add(queue);
         }
         sink.set_volume(self.volume as f32 / 100.0);
-        sink
+        Arc::new(sink)
     }
 
     /// Drop the stream once the device has failed; true while there is no device.
     fn output_lost(&mut self) -> bool {
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|o| o.failed.load(Ordering::Acquire))
-        {
+        if self.output.as_ref().is_some_and(|o| o.dead(Instant::now())) {
             // Also ends cpal's thread, which spins on a failed ALSA device
             self.output = None;
             // Hold the clock where the sound stopped
@@ -623,10 +681,13 @@ impl RodioBackend {
         }
 
         let duration = Duration::from_millis(pos_ms);
-        // shortcut: rodio 0.20's `Sink::try_seek` waits with no timeout, so a device that
-        // dies during this very seek hangs the player thread; upgrade once rodio's seek can
-        // time out (check 0.21+).
-        match self.sink.try_seek(duration) {
+        let sink = self.sink.clone();
+        let Some(answer) = seek_unless_gone(&sink, duration, || self.output_lost()) else {
+            // The device died during the seek: the track starts again there once it is back
+            self.accumulated_ms = pos_ms;
+            return;
+        };
+        match answer {
             Ok(()) => {
                 self.accumulated_ms = pos_ms;
                 if self.start_instant.is_some() {
@@ -741,7 +802,7 @@ mod tests {
     /// A backend whose output device is gone (as after `output_lost`).
     fn backend_without_device() -> RodioBackend {
         RodioBackend {
-            sink: Sink::new_idle().0,
+            sink: Arc::new(Sink::new_idle().0),
             output: None,
             reopen: Reopen::default(),
             current_channels: 2,
@@ -877,5 +938,57 @@ mod tests {
         // Assert
         assert!(failed.load(Ordering::Acquire));
         assert_eq!(STREAM_ERROR_LOGS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_seek_gives_up_when_the_device_is_gone_instead_of_waiting_forever() {
+        // Arrange: a sound that nothing pulls any more, as after a PipeWire restart
+        let (sink, _queue) = Sink::new_idle();
+        sink.append(rodio::source::SineWave::new(440.0));
+        let sink = Arc::new(sink);
+
+        // Act
+        let started = Instant::now();
+        let answer = seek_unless_gone(&sink, Duration::from_secs(5), || true);
+
+        // Assert
+        assert!(answer.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_seek_on_a_playing_device_is_applied() {
+        // Arrange: a device that keeps pulling the sink
+        let (sink, mut queue) = Sink::new_idle();
+        sink.append(rodio::source::SineWave::new(440.0));
+        let sink = Arc::new(sink);
+        let done = Arc::new(AtomicBool::new(false));
+        let pulling = done.clone();
+        let device = std::thread::spawn(move || {
+            while !pulling.load(Ordering::Relaxed) {
+                queue.next();
+            }
+        });
+
+        // Act
+        let answer = seek_unless_gone(&sink, Duration::from_secs(5), || false);
+        done.store(true, Ordering::Relaxed);
+        device.join().unwrap();
+
+        // Assert
+        assert!(matches!(answer, Some(Ok(()))));
+    }
+
+    #[test]
+    fn a_device_that_stops_asking_for_audio_counts_as_lost() {
+        // Arrange: after a PipeWire restart cpal waits forever and reports no error
+        let opened = Instant::now();
+        let ms = |n| opened + Duration::from_millis(n);
+
+        // Act / Assert: callbacks every few ms keep it alive, 2 s without one ends it
+        assert!(!went_silent(opened, 0, ms(1_500)));
+        assert!(!went_silent(opened, 4_000, ms(5_900)));
+        assert!(went_silent(opened, 4_000, ms(6_100)));
+        assert!(went_silent(opened, 0, ms(2_100)));
     }
 }
