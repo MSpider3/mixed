@@ -185,6 +185,70 @@ where
     }
 
     fn try_seek(&mut self, pos: std::time::Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(pos)
+        self.inner.try_seek(pos)?;
+        // A skip queued before the seek is stale, and our decoders restart at a frame
+        self.skip_request
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.internal_skip = 0;
+        self.channel_idx = 0;
+        self.batch_len = 0;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// Stereo samples numbered 0, 1, 2...; a seek restarts at a frame, as our decoders do.
+    struct Numbered(u32);
+
+    impl Iterator for Numbered {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            self.0 += 1;
+            (self.0 <= 1000).then_some((self.0 - 1) as f32)
+        }
+    }
+
+    impl Source for Numbered {
+        fn current_frame_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn sample_rate(&self) -> u32 {
+            1000
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+        fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+            self.0 = pos.as_millis() as u32 * 2;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_native_seek_drops_skips_and_taps_the_first_channel_again() {
+        // Arrange: stopped mid-frame, with a skip queued while paused
+        let buffer = new_shared_buffer(BATCH_SIZE);
+        let skip = Arc::new(AtomicU64::new(0));
+        let mut source = VisualizerSource::new(Numbered(0), buffer.clone(), skip.clone());
+        source.next();
+        skip.store(100, Ordering::Release);
+
+        // Act
+        source.try_seek(Duration::ZERO).unwrap();
+        let played: Vec<f32> = source.by_ref().take(2 * BATCH_SIZE).collect();
+
+        // Assert: the seek target plays, and the visualizer gets the left channel
+        assert_eq!(played[0], 0.0);
+        let tapped = buffer.lock().unwrap().read_latest(BATCH_SIZE);
+        let left: Vec<f32> = (0..BATCH_SIZE).map(|i| (2 * i) as f32).collect();
+        assert_eq!(tapped, left);
     }
 }
