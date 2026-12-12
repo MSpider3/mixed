@@ -123,6 +123,8 @@ pub struct App {
     /// The help view's filter, while one is typed or kept.
     pub help_filter: String,
     pub help_filtering: bool,
+    /// A mouse drag that began on the progress bar (only that drag seeks)
+    pub bar_drag: bool,
     /// First line of the help view that is shown, and the most it can be
     /// (set by the drawing, which knows the height).
     pub help_scroll: usize,
@@ -229,6 +231,8 @@ pub struct UiBounds {
     pub artist_rect: Option<ratatui::layout::Rect>,
     pub footer_source_rect: Option<ratatui::layout::Rect>,
     pub footer_tabs_rect: Option<ratatui::layout::Rect>,
+    /// Where each footer tab is drawn: first x, one past the last x, and its panel.
+    pub footer_tabs: Vec<(u16, u16, ActivePanel)>,
     pub scrollbar_rect: Option<ratatui::layout::Rect>,
     /// The list rows on screen: their y and the cursor position each one selects.
     pub rows: Vec<(u16, usize)>,
@@ -243,6 +247,7 @@ impl UiBounds {
         self.artist_rect = None;
         self.footer_source_rect = None;
         self.footer_tabs_rect = None;
+        self.footer_tabs.clear();
         self.scrollbar_rect = None;
         self.rows.clear();
     }
@@ -311,6 +316,7 @@ impl App {
             search_scope: None,
             help_filter: String::new(),
             help_filtering: false,
+            bar_drag: false,
             help_scroll: 0,
             help_scroll_max: std::cell::Cell::new(0),
             audio_summary: None,
@@ -2087,12 +2093,14 @@ impl App {
                 tracks.iter().map(|(id, _)| id.clone()).collect();
             let mut i = 0;
             let mut current_removed = false;
+            let mut queue_over = false;
             while i < self.playlist.len() {
                 if remove_set.contains(&self.playlist.entries[i].id) {
                     let is_current = Some(i) == self.playlist.current_real_index();
-                    self.playlist.remove(i);
+                    let over = self.playlist.remove(i);
                     if is_current {
                         current_removed = true;
+                        queue_over |= over;
                     }
                 } else {
                     i += 1;
@@ -2102,7 +2110,9 @@ impl App {
                 self.clear_playlist();
                 return;
             }
-            if current_removed {
+            if queue_over {
+                self.stop();
+            } else if current_removed {
                 self.play_current();
             }
             if self.queue_cursor >= self.playlist.len() && !self.playlist.is_empty() {
