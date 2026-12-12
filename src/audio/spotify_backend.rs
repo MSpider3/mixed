@@ -2,7 +2,7 @@ use crate::audio::pcm_source::PcmSource;
 #[cfg(feature = "spotify")]
 use crate::audio::pcm_source::PcmWriter;
 #[cfg(feature = "spotify")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "spotify")]
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +40,8 @@ const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 struct LibrespotPcmSink {
     writer: Arc<Mutex<PcmWriter>>,
     stopped: Arc<AtomicBool>,
+    /// Bumped, with the writer locked, whenever the ring is emptied (seek, load, stop).
+    flushes: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "spotify")]
@@ -56,6 +58,7 @@ impl Sink for LibrespotPcmSink {
 
     fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
         if let AudioPacket::Samples(samples) = packet {
+            let flushes = self.flushes.load(Ordering::Acquire);
             let mut idx = 0;
             let mut batch = [0.0f32; 512];
             while idx < samples.len() && !self.stopped.load(Ordering::Acquire) {
@@ -63,11 +66,16 @@ impl Sink for LibrespotPcmSink {
                 for i in 0..chunk_size {
                     batch[i] = samples[idx + i] as f32;
                 }
-                let written = if let Ok(writer) = self.writer.lock() {
-                    writer.push_slice(&batch[..chunk_size])
-                } else {
+                let Ok(writer) = self.writer.lock() else {
                     break;
                 };
+                // The ring was emptied while this packet waited: the rest of it is stale
+                if self.flushes.load(Ordering::Acquire) != flushes {
+                    break;
+                }
+                // All of a chunk of whole frames or none: half a frame would swap the channels
+                let written = writer.push_slice(&batch[..chunk_size]);
+                drop(writer);
                 idx += written;
                 if written < chunk_size {
                     // Backpressure: sleep briefly to let the audio engine consume samples
@@ -103,6 +111,8 @@ pub struct SpotifyBackend {
     writer_holder: Arc<Mutex<PcmWriter>>,
     #[cfg(feature = "spotify")]
     stopped: Arc<AtomicBool>,
+    #[cfg(feature = "spotify")]
+    flushes: Arc<AtomicU64>,
     /// True once `Session::connect` has succeeded on the current session.
     #[cfg(feature = "spotify")]
     connected: bool,
@@ -244,6 +254,7 @@ fn build_session_and_player(
     rt: &tokio::runtime::Runtime,
     writer_holder: &Arc<Mutex<PcmWriter>>,
     stopped: &Arc<AtomicBool>,
+    flushes: &Arc<AtomicU64>,
     failure: &Arc<Mutex<Option<String>>>,
     position: &Arc<Mutex<Option<u64>>>,
     active_track: &Arc<Mutex<Option<SpotifyUri>>>,
@@ -255,6 +266,7 @@ fn build_session_and_player(
 
     let writer_clone = writer_holder.clone();
     let stopped_clone = stopped.clone();
+    let flushes_clone = flushes.clone();
     let player_config = PlayerConfig {
         bitrate: librespot_playback::config::Bitrate::Bitrate320,
         gapless: true,
@@ -269,6 +281,7 @@ fn build_session_and_player(
             Box::new(LibrespotPcmSink {
                 writer: writer_clone.clone(),
                 stopped: stopped_clone.clone(),
+                flushes: flushes_clone.clone(),
             })
         },
     );
@@ -373,6 +386,7 @@ impl SpotifyBackend {
 
             let writer_holder = Arc::new(Mutex::new(_writer));
             let stopped = Arc::new(AtomicBool::new(false));
+            let flushes = Arc::new(AtomicU64::new(0));
             let failure = Arc::new(Mutex::new(None));
             let position = Arc::new(Mutex::new(None));
             let active_track = Arc::new(Mutex::new(None));
@@ -383,6 +397,7 @@ impl SpotifyBackend {
                         rt,
                         &writer_holder,
                         &stopped,
+                        &flushes,
                         &failure,
                         &position,
                         &active_track,
@@ -398,6 +413,7 @@ impl SpotifyBackend {
                 player,
                 writer_holder,
                 stopped,
+                flushes,
                 connected: false,
                 load_attempts: 0,
                 start_position_ms: 0,
@@ -432,6 +448,7 @@ impl SpotifyBackend {
                 rt,
                 &self.writer_holder,
                 &self.stopped,
+                &self.flushes,
                 &self.failure,
                 &self.position,
                 &self.active_track,
@@ -534,6 +551,10 @@ impl SpotifyBackend {
                     .is_ok_and(|w| w.is_empty() && !w.is_ended());
             if !starved {
                 self.empty_since = None;
+                // Audio flows again: a later stall gets the full number of reloads
+                if playing {
+                    self.load_attempts = 1;
+                }
                 return;
             }
             let since = *self.empty_since.get_or_insert(now);
@@ -692,6 +713,7 @@ impl SpotifyBackend {
             if let Ok(mut w) = self.writer_holder.lock() {
                 w.flush();
                 *w = new_writer;
+                self.flushes.fetch_add(1, Ordering::AcqRel);
             }
             self.pcm_source = Some(new_source);
             self.stopped.store(false, Ordering::Release);
@@ -742,8 +764,13 @@ impl SpotifyBackend {
         {
             if let Ok(w) = self.writer_holder.lock() {
                 w.flush();
+                self.flushes.fetch_add(1, Ordering::AcqRel);
                 // Seeking back from the last seconds must not leave the old end mark
                 w.set_ended(false);
+            }
+            // A position reported before the seek would move the clock back
+            if let Ok(mut p) = self.position.lock() {
+                *p = None;
             }
             self.last_position_ms = u64::from(position_ms);
             self.empty_since = None;
@@ -766,6 +793,7 @@ impl SpotifyBackend {
             }
             if let Ok(w) = self.writer_holder.lock() {
                 w.flush();
+                self.flushes.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(ref player) = self.player {
                 player.stop();
@@ -835,5 +863,85 @@ mod tests {
         backend.check_stall(true, t + STALL_LIMIT * 2);
         backend.check_stall(true, t + STALL_LIMIT * 4);
         assert!(backend.take_failure().is_none());
+    }
+
+    #[test]
+    fn a_spotify_track_that_plays_again_after_a_stall_gets_its_reloads_back() {
+        let mut backend = SpotifyBackend::new();
+        let start = std::time::Instant::now();
+        // Earlier stalls in this track used up the reloads
+        backend.load_attempts = MAX_LOAD_ATTEMPTS;
+
+        // Still no audio after the reload: nothing is given back
+        backend.check_stall(true, start);
+        assert_eq!(backend.load_attempts, MAX_LOAD_ATTEMPTS);
+
+        // Audio arrives again: a later stall is reloaded as often as the first
+        backend.writer_holder.lock().unwrap().push(0.0).unwrap();
+        backend.check_stall(true, start);
+        assert_eq!(backend.load_attempts, 1);
+    }
+
+    #[test]
+    fn a_position_reported_before_a_seek_is_not_used_after_it() {
+        let mut backend = SpotifyBackend::new();
+        *backend.position.lock().unwrap() = Some(10_000);
+        backend.seek(60_000);
+        assert_eq!(backend.take_position_ms(), None);
+        assert_eq!(backend.last_position_ms, 60_000);
+    }
+
+    #[test]
+    fn a_seek_in_the_middle_of_a_packet_keeps_left_and_right_in_place() {
+        let mut backend = SpotifyBackend::new();
+        let (mut source, writer) = PcmSource::new(2, 44100, 1024);
+        *backend.writer_holder.lock().unwrap() = writer;
+        let mut sink = LibrespotPcmSink {
+            writer: backend.writer_holder.clone(),
+            stopped: backend.stopped.clone(),
+            flushes: backend.flushes.clone(),
+        };
+        let stereo = |l: f64, samples: usize| -> Vec<f64> {
+            (0..samples)
+                .map(|i| if i % 2 == 0 { l } else { -l })
+                .collect()
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Before the seek: left 1, right -1, more than the ring holds
+        let old = stereo(1.0, 1536);
+        let writing = std::thread::spawn(move || {
+            let packet = AudioPacket::Samples(old);
+            sink.write(packet, &mut Converter::new(None)).unwrap();
+            sink
+        });
+        while backend.writer_holder.lock().unwrap().len() < 1024 {
+            wait();
+        }
+        // rodio takes samples one at a time; the writer may refill a single slot
+        let mut heard = vec![source.next().unwrap()];
+        wait();
+        heard.push(source.next().unwrap());
+        backend.seek(30_000);
+        let mut sink = writing.join().unwrap();
+
+        // After the seek: left 2, right -2
+        let new = AudioPacket::Samples(stereo(2.0, 512));
+        sink.write(new, &mut Converter::new(None)).unwrap();
+        let after_seek = heard.len();
+        heard.extend((0..1100).map(|_| source.next().unwrap()));
+
+        for (i, &s) in heard.iter().enumerate() {
+            let left = i % 2 == 0;
+            assert!(
+                s == 0.0 || (left == (s > 0.0)),
+                "sample {i} ({s}) is on the wrong channel"
+            );
+            assert!(
+                i < after_seek || s.abs() != 1.0,
+                "sample {i} is audio from before the seek"
+            );
+        }
+        assert_eq!(heard.iter().filter(|&&s| s == 2.0).count(), 256);
     }
 }

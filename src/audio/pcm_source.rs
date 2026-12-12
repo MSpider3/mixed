@@ -19,17 +19,17 @@ impl PcmWriter {
         self.queue.push(sample)
     }
 
-    /// Push a slice of audio samples. Returns the number of samples actually written.
+    /// Push a slice of audio samples, all of them or none if they do not fit (so a
+    /// slice of whole frames never leaves half a frame queued). Returns the number written.
     pub fn push_slice(&self, samples: &[f32]) -> usize {
-        let mut written = 0;
-        for &s in samples {
-            if self.queue.push(s).is_ok() {
-                written += 1;
-            } else {
-                break;
-            }
+        // Only the reader frees slots meanwhile, so a single writer's pushes all succeed
+        if self.queue.capacity() - self.queue.len() < samples.len() {
+            return 0;
         }
-        written
+        for &s in samples {
+            let _ = self.queue.push(s);
+        }
+        samples.len()
     }
 
     /// Flush all buffered samples immediately (e.g., on seek or track change).
@@ -65,6 +65,9 @@ pub struct PcmSource {
     ended: Arc<AtomicBool>,
     channels: u16,
     sample_rate: u32,
+    /// Channel of the next sample, and whether the current frame is silence.
+    frame_pos: u16,
+    silent_frame: bool,
 }
 
 impl PcmSource {
@@ -83,6 +86,8 @@ impl PcmSource {
             ended,
             channels,
             sample_rate,
+            frame_pos: 0,
+            silent_frame: false,
         };
 
         (source, writer)
@@ -99,12 +104,20 @@ impl Iterator for PcmSource {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        let frame_start = self.frame_pos == 0;
+        self.frame_pos = (self.frame_pos + 1) % self.channels.max(1);
+        if self.silent_frame && !frame_start {
+            return Some(0.0);
+        }
         if let Some(sample) = self.queue.pop() {
+            self.silent_frame = false;
             Some(sample)
         } else if self.ended.load(Ordering::Acquire) {
             None
         } else {
-            // Buffer underrun: yield silence so rodio sink doesn't terminate prematurely
+            // Buffer underrun: yield silence so rodio sink doesn't terminate prematurely,
+            // for the whole frame, so audio arriving meanwhile starts on the first channel
+            self.silent_frame = true;
             Some(0.0)
         }
     }
@@ -170,6 +183,26 @@ mod tests {
         assert_eq!(source.next(), Some(0.5));
         // Queue now empty and ended is true -> should return None
         assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn a_slice_is_queued_whole_or_not_at_all() {
+        let (_source, writer) = PcmSource::new(2, 44100, 4);
+        assert_eq!(writer.push_slice(&[0.1, 0.2]), 2);
+        assert_eq!(writer.push_slice(&[0.3, 0.4, 0.5, 0.6]), 0);
+        assert_eq!(writer.len(), 2);
+    }
+
+    #[test]
+    fn audio_arriving_during_an_underrun_starts_on_the_left_channel() {
+        let (mut source, writer) = PcmSource::new(2, 44100, 1024);
+        // The left channel of a silent frame...
+        assert_eq!(source.next(), Some(0.0));
+        writer.push_slice(&[1.0, -1.0]);
+        // ...keeps its right channel silent too
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(1.0));
+        assert_eq!(source.next(), Some(-1.0));
     }
 
     #[test]
