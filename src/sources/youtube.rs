@@ -231,6 +231,62 @@ fn ytmusic_builder() -> ytmapi_rs::YtMusicBuilder<ytmapi_rs::builder::NoToken> {
     ytmapi_rs::YtMusicBuilder::new_with_client(ytmapi_rs::Client::new_from_reqwest_client(http))
 }
 
+/// Where a filtered search response lists its results.
+#[cfg(feature = "youtube")]
+const SEARCH_RESULTS_POINTER: &str = "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer\
+     /content/sectionListRenderer/contents/0/musicShelfRenderer/contents";
+
+/// Parses a search response. ytmapi-rs fails the whole search when one result has an
+/// unexpected shape (a music video among the songs, an audiobook among the albums), so
+/// on failure each result is parsed alone and the ones that fail are left out.
+#[cfg(feature = "youtube")]
+fn parse_search_leniently<A, Q, T>(raw: String, query: &Q) -> Result<Vec<T>, ytmapi_rs::Error>
+where
+    A: ytmapi_rs::auth::AuthToken,
+    Q: ytmapi_rs::query::Query<A, Output = Vec<T>>,
+{
+    let error = match ytmapi_rs::process_json::<Q, A>(raw.clone(), query) {
+        Ok(items) => return Ok(items),
+        Err(e) => e,
+    };
+    let Some(mut doc) = serde_json::from_str::<serde_json::Value>(&raw).ok() else {
+        return Err(error);
+    };
+    let Some(results) = doc
+        .pointer(SEARCH_RESULTS_POINTER)
+        .and_then(|r| r.as_array())
+        .cloned()
+    else {
+        return Err(error);
+    };
+    let mut items = Vec::new();
+    for result in results {
+        if let Some(slot) = doc.pointer_mut(SEARCH_RESULTS_POINTER) {
+            *slot = serde_json::Value::Array(vec![result]);
+        }
+        let one = serde_json::to_string(&doc).unwrap_or_default();
+        if let Ok(parsed) = ytmapi_rs::process_json::<Q, A>(one, query) {
+            items.extend(parsed);
+        }
+    }
+    if items.is_empty() {
+        return Err(error);
+    }
+    log::debug!("YouTube search: skipped results ytmapi-rs cannot parse ({error})");
+    Ok(items)
+}
+
+/// One search request, tolerant of results ytmapi-rs cannot parse.
+#[cfg(feature = "youtube")]
+async fn search_leniently<A, Q, T>(yt: &YtMusic<A>, query: Q) -> Result<Vec<T>, ytmapi_rs::Error>
+where
+    A: ytmapi_rs::auth::AuthToken,
+    Q: ytmapi_rs::query::Query<A, Output = Vec<T>>,
+{
+    let raw = yt.raw_json_query::<Q>(&query).await?;
+    parse_search_leniently::<A, Q, T>(raw, &query)
+}
+
 /// Whether a library page is YouTube Music's "No albums yet" style message, which
 /// ytmapi-rs fails to parse instead of returning no items.
 #[cfg(feature = "youtube")]
@@ -346,13 +402,26 @@ impl YouTubeClient {
             return Err("YouTube Music client not initialized".to_string());
         };
 
+        use ytmapi_rs::query::search::{
+            AlbumsFilter, FilteredSearch, PlaylistsFilter, SongsFilter,
+        };
+        use ytmapi_rs::query::SearchQuery;
         // Independent requests, so they run together
         macro_rules! search_all {
             ($client:expr) => {
                 tokio::join!(
-                    $client.search_songs(query),
-                    $client.search_albums(query),
-                    $client.search_playlists(query),
+                    search_leniently(
+                        $client,
+                        SearchQuery::<FilteredSearch<SongsFilter>>::from(query)
+                    ),
+                    search_leniently(
+                        $client,
+                        SearchQuery::<FilteredSearch<AlbumsFilter>>::from(query)
+                    ),
+                    search_leniently(
+                        $client,
+                        SearchQuery::<FilteredSearch<PlaylistsFilter>>::from(query)
+                    ),
                 )
             };
         }
@@ -840,6 +909,110 @@ impl crate::sources::MusicSource for YouTubeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "youtube")]
+    fn canned_song_search(results: &[serde_json::Value]) -> String {
+        serde_json::json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {
+            "content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {
+                "contents": results}}]}}}}]}}})
+        .to_string()
+    }
+
+    #[cfg(feature = "youtube")]
+    fn canned_song_result(title: &str, byline: serde_json::Value) -> serde_json::Value {
+        let text = |t: &str| serde_json::json!({"text": t});
+        let column = |runs: serde_json::Value| serde_json::json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": runs}}});
+        serde_json::json!({"musicResponsiveListItemRenderer": {
+            "flexColumns": [column(serde_json::json!([text(title)])), column(byline),
+                column(serde_json::json!([text("1M plays")]))],
+            "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                {"url": "https://example.invalid/a.jpg", "width": 60, "height": 60}]}}},
+            "playlistItemData": {"videoId": title}}})
+    }
+
+    #[cfg(feature = "youtube")]
+    #[test]
+    fn a_music_video_among_the_songs_does_not_hide_the_songs() {
+        use ytmapi_rs::query::search::{FilteredSearch, SongsFilter};
+        use ytmapi_rs::query::SearchQuery;
+        let text = |t: &str| serde_json::json!({"text": t});
+        let album = serde_json::json!({"text": "Album", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_x"}}});
+        let song = canned_song_result(
+            "Song",
+            serde_json::json!([
+                text("Artist"),
+                text(" • "),
+                album,
+                text(" • "),
+                text("3:56")
+            ]),
+        );
+        // A music video's byline is "Artist • 101M views • 3:56": no album to link
+        let video = canned_song_result(
+            "Video",
+            serde_json::json!([
+                text("Artist"),
+                text(" • "),
+                text("101M views"),
+                text(" • "),
+                text("3:56")
+            ]),
+        );
+        let query = SearchQuery::<FilteredSearch<SongsFilter>>::from("q");
+
+        let raw = canned_song_search(&[video.clone(), song.clone(), video]);
+        let strict = ytmapi_rs::process_json::<SearchQuery<FilteredSearch<SongsFilter>>, NoAuthToken>(
+            raw.clone(),
+            &query,
+        );
+        assert!(strict.is_err(), "ytmapi-rs rejects the whole search");
+
+        let songs = parse_search_leniently::<NoAuthToken, _, _>(raw, &query).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "Song");
+
+        let only_video = canned_song_search(&[canned_song_result(
+            "Video",
+            serde_json::json!([
+                text("Artist"),
+                text(" • "),
+                text("101M views"),
+                text(" • "),
+                text("3:56")
+            ]),
+        )]);
+        assert!(parse_search_leniently::<NoAuthToken, _, _>(only_video, &query).is_err());
+    }
+
+    /// Live, signed-out: these queries make ytmapi-rs reject a whole song or album search.
+    #[cfg(feature = "youtube")]
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn live_searches_survive_results_ytmapi_cannot_parse() {
+        let yt = ytmusic_builder().build().await.unwrap();
+        for query in ["german", "bedtime story", "audiobook"] {
+            let songs = search_leniently(
+                &yt,
+                ytmapi_rs::query::SearchQuery::<
+                    ytmapi_rs::query::search::FilteredSearch<ytmapi_rs::query::search::SongsFilter>,
+                >::from(query),
+            )
+            .await
+            .unwrap();
+            assert!(!songs.is_empty(), "no songs for {query}");
+            let albums = search_leniently(
+                &yt,
+                ytmapi_rs::query::SearchQuery::<
+                    ytmapi_rs::query::search::FilteredSearch<
+                        ytmapi_rs::query::search::AlbumsFilter,
+                    >,
+                >::from(query),
+            )
+            .await
+            .unwrap();
+            assert!(!albums.is_empty(), "no albums for {query}");
+        }
+    }
 
     #[cfg(feature = "youtube")]
     #[test]
