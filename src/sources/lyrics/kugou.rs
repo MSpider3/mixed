@@ -112,7 +112,11 @@ fn is_track(found: &Match, query: &LyricsQuery, exact: bool) -> bool {
         && if exact {
             got == want
         } else {
-            got.contains(&want) || want.contains(&got)
+            // A substring title needs the artist and length to back it up
+            got == want
+                || (!squash(&query.artist).is_empty()
+                    && query.duration_secs.is_some()
+                    && (got.contains(&want) || want.contains(&got)))
         };
     let (artist, singer) = (
         squash(&query.artist),
@@ -282,6 +286,7 @@ mod tests {
         let query = |title: &str| LyricsQuery {
             title: title.into(),
             artist: "The Weeknd".into(),
+            duration_secs: Some(200),
             ..Default::default()
         };
         // An empty title (all punctuation) is no title
@@ -312,6 +317,13 @@ mod tests {
             &query("Blinding Lights"),
             true
         ));
+        // Without an artist and a length, only the exact title counts
+        let bare = LyricsQuery {
+            title: "Home".into(),
+            ..Default::default()
+        };
+        assert!(!is_track(&found("Homesick", "Anyone"), &bare, false));
+        assert!(is_track(&found("Home", "Anyone"), &bare, true));
         assert!(is_track(
             &found("Blinding Lights (Live)", "The Weeknd"),
             &query("Blinding Lights"),
