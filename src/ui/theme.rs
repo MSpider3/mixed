@@ -230,9 +230,12 @@ pub fn adapt(buf: &mut Buffer) {
 /// Parse a colour report such as `rgb:1e1e/2727/5252` (1 to 4 hex digits per channel).
 fn parse_rgb(spec: &str) -> Option<(u8, u8, u8)> {
     let mut channels = spec.strip_prefix("rgb:")?.split('/').map(|hex| {
+        if hex.len() > 4 {
+            return None;
+        }
         let value = u32::from_str_radix(hex, 16).ok()?;
         let max = (1u32 << (4 * hex.len() as u32)) - 1;
-        (hex.len() <= 4).then(|| (value * 255 / max) as u8)
+        Some((value * 255 / max) as u8)
     });
     let rgb = (channels.next()??, channels.next()??, channels.next()??);
     channels.next().is_none().then_some(rgb)
@@ -284,8 +287,21 @@ pub fn detect_terminal() {
 /// Ask the terminal for its colours again, as its theme may have changed. Must run
 /// where nothing else reads the terminal meanwhile. True if the colours changed.
 pub fn redetect_colors() -> bool {
+    redetect_colors_with(query_terminal)
+}
+
+fn redetect_colors_with(query: impl FnOnce() -> String) -> bool {
+    // It did not report them at startup either: asking again would only hold the
+    // keyboard for the reply timeout, on every focus change
+    if TERMINAL_COLORS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        return false;
+    }
     // No answer: keep what is known
-    let Some(colors) = parse_replies(&query_terminal()) else {
+    let Some(colors) = parse_replies(&query()) else {
         return false;
     };
     let mut current = TERMINAL_COLORS.write().unwrap_or_else(|e| e.into_inner());
@@ -468,6 +484,19 @@ mod tests {
         assert!(parse_replies("\x1b]10;rgb:ff/ff/ff\x1b\\").is_none());
         assert_eq!(parse_rgb("rgb:f/0/8"), Some((255, 0, 136)));
         assert_eq!(parse_rgb("rgb:12345/0/0"), None);
+    }
+
+    #[test]
+    fn colour_reports_with_too_many_digits_are_ignored() {
+        // 8 hex digits fit a u32, but are no 16-bit channel
+        assert_eq!(parse_rgb("rgb:ffffffff/0/0"), None);
+        assert_eq!(parse_rgb("rgb:0/0/12345678"), None);
+    }
+
+    #[test]
+    fn colours_are_not_asked_again_of_a_terminal_that_never_reported_them() {
+        set_terminal_colors(None);
+        assert!(!redetect_colors_with(|| panic!("the terminal was queried")));
     }
 
     #[test]

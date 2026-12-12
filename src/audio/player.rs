@@ -167,6 +167,14 @@ impl AudioBackend {
     pub fn current_sample_rate(&self) -> u32 {
         self.0.current_sample_rate
     }
+
+    pub fn recover_output(&mut self, now: std::time::Instant) -> bool {
+        self.0.recover_output(now)
+    }
+
+    pub fn resume_after_reopen(&mut self, pcm: Option<crate::audio::pcm_source::PcmSource>) {
+        self.0.resume_after_reopen(pcm);
+    }
 }
 
 /// Drop what a later `Load` makes pointless: earlier Loads and the playback
@@ -421,6 +429,12 @@ impl Player {
                         break;
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                }
+
+                // The output device failed: open it again and go on where the track was
+                if backend.recover_output(std::time::Instant::now()) && !was_finished {
+                    let pcm = current_is_spotify.then(|| spotify_backend.get_or_create_source());
+                    backend.resume_after_reopen(pcm);
                 }
 
                 spotify_backend.check_stall(

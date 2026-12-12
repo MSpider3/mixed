@@ -113,9 +113,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let original_hook = std::panic::take_hook();
     let main_thread = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
-        // A panic on a worker thread (audio, network, MPRIS) does not end the app,
-        // so the terminal must stay in TUI mode; the report goes to the log only.
-        if std::thread::current().id() != main_thread {
+        // A panic on a worker thread (audio, network, MPRIS) ends the app only where
+        // panics abort (the release build); otherwise the terminal must stay in TUI
+        // mode and the report goes to the log only.
+        if std::thread::current().id() != main_thread && !cfg!(panic = "abort") {
             original_hook(info);
             return;
         }
