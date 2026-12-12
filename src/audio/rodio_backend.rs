@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::dynamic_mixer::{DynamicMixer, DynamicMixerController};
+use rodio::{Sink, Source};
 
 use crate::audio::growing_file::DownloadProgress;
 use crate::audio::symphonia_source::{SourceError, SymphoniaSource};
@@ -14,6 +16,131 @@ const PCM_STREAM_PATH: &str = "spotify:stream";
 
 /// Minimum distance ahead of the playhead for an in-place seek on a partial file.
 const FORWARD_SEEK_MARGIN_MS: u64 = 1000;
+
+/// First wait before another attempt to open a failed output device; it doubles
+/// with each attempt up to `REOPEN_MAX_DELAY`.
+const REOPEN_FIRST_DELAY: Duration = Duration::from_millis(500);
+const REOPEN_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// The device stream and the mixer that feeds it: rodio's `OutputStream`, but with
+/// an error callback of our own, as rodio's prints every error to stderr (the log).
+struct Output {
+    mixer: Arc<DynamicMixerController<f32>>,
+    /// Set by the error callback: the stream is dead and must be opened again.
+    failed: Arc<AtomicBool>,
+    _stream: rodio::cpal::Stream,
+}
+
+/// Paces the attempts to open the output device again after it failed.
+#[derive(Default)]
+struct Reopen {
+    last_try: Option<Instant>,
+    delay: Duration,
+}
+
+impl Reopen {
+    /// Whether to try now; counts the attempt.
+    fn due(&mut self, now: Instant) -> bool {
+        match self.last_try.map(|t| now.saturating_duration_since(t)) {
+            Some(since) if since < self.delay => return false,
+            Some(since) if since <= REOPEN_MAX_DELAY * 2 => {
+                self.delay = (self.delay * 2).min(REOPEN_MAX_DELAY);
+            }
+            // First failure, or the device worked for a while since the last one
+            _ => self.delay = REOPEN_FIRST_DELAY,
+        }
+        self.last_try = Some(now);
+        true
+    }
+}
+
+/// cpal calls this on every failure of the stream, over a thousand times a second
+/// once ALSA reports POLLERR: flag it for the player thread and log it once.
+fn on_stream_error(failed: Arc<AtomicBool>) -> impl FnMut(rodio::cpal::StreamError) + Send {
+    move |err| {
+        if !failed.swap(true, Ordering::AcqRel) {
+            log::error!("Audio output failed: {err}");
+        }
+    }
+}
+
+/// Open the default output device, else any other (as `OutputStream::try_default`).
+fn open_output() -> Option<Output> {
+    let host = rodio::cpal::default_host();
+    if let Some(output) = host.default_output_device().as_ref().and_then(open_device) {
+        return Some(output);
+    }
+    host.output_devices().ok()?.find_map(|d| open_device(&d))
+}
+
+/// Open `device` with its default format, else the first other one it accepts.
+fn open_device(device: &rodio::cpal::Device) -> Option<Output> {
+    if let Some(output) = device
+        .default_output_config()
+        .ok()
+        .and_then(|config| open_stream(device, config))
+    {
+        return Some(output);
+    }
+    device
+        .supported_output_configs()
+        .ok()?
+        .find_map(|config| open_stream(device, config.with_max_sample_rate()))
+}
+
+fn open_stream(
+    device: &rodio::cpal::Device,
+    config: rodio::cpal::SupportedStreamConfig,
+) -> Option<Output> {
+    use rodio::cpal::SampleFormat as F;
+    let (mixer, rx) = rodio::dynamic_mixer::mixer::<f32>(config.channels(), config.sample_rate().0);
+    let failed = Arc::new(AtomicBool::new(false));
+    let on_error = on_stream_error(failed.clone());
+    let stream_config = config.config();
+    let stream = match config.sample_format() {
+        F::F32 => build_stream::<f32>(device, &stream_config, rx, on_error),
+        F::F64 => build_stream::<f64>(device, &stream_config, rx, on_error),
+        F::I8 => build_stream::<i8>(device, &stream_config, rx, on_error),
+        F::I16 => build_stream::<i16>(device, &stream_config, rx, on_error),
+        F::I32 => build_stream::<i32>(device, &stream_config, rx, on_error),
+        F::I64 => build_stream::<i64>(device, &stream_config, rx, on_error),
+        F::U8 => build_stream::<u8>(device, &stream_config, rx, on_error),
+        F::U16 => build_stream::<u16>(device, &stream_config, rx, on_error),
+        F::U32 => build_stream::<u32>(device, &stream_config, rx, on_error),
+        F::U64 => build_stream::<u64>(device, &stream_config, rx, on_error),
+        _ => return None,
+    }
+    .ok()?;
+    stream.play().ok()?;
+    Some(Output {
+        mixer,
+        failed,
+        _stream: stream,
+    })
+}
+
+fn build_stream<T>(
+    device: &rodio::cpal::Device,
+    config: &rodio::cpal::StreamConfig,
+    mut rx: DynamicMixer<f32>,
+    on_error: impl FnMut(rodio::cpal::StreamError) + Send + 'static,
+) -> Result<rodio::cpal::Stream, rodio::cpal::BuildStreamError>
+where
+    T: rodio::cpal::SizedSample + rodio::cpal::FromSample<f32>,
+{
+    device.build_output_stream::<T, _, _>(
+        config,
+        move |data: &mut [T], _| {
+            for d in data.iter_mut() {
+                *d = rx
+                    .next()
+                    .map_or(T::EQUILIBRIUM, <T as rodio::cpal::Sample>::from_sample);
+            }
+        },
+        on_error,
+        None,
+    )
+}
 
 /// A track that is being played from a partially downloaded file.
 struct Growing {
@@ -40,8 +167,9 @@ fn skip_samples(ms: u64, sample_rate: u32, channels: u16) -> u64 {
 
 pub struct RodioBackend {
     sink: Sink,
-    _stream: OutputStream,
-    handle: OutputStreamHandle,
+    /// None while the device is lost and not yet opened again.
+    output: Option<Output>,
+    reopen: Reopen,
     current_channels: u16,
     pub current_sample_rate: u32,
     total_duration: Option<Duration>,
@@ -63,32 +191,17 @@ pub struct RodioBackend {
 
 impl RodioBackend {
     pub fn new(sample_buffer: SharedSampleBuffer) -> Option<Self> {
-        let stream_res = run_with_high_priority(|| {
-            if let Ok(res) = OutputStream::try_default() {
-                return Some(res);
-            }
-            use rodio::cpal::traits::HostTrait;
-            let host = rodio::cpal::default_host();
-            let device = host.default_output_device()?;
-            OutputStream::try_from_device(&device).ok()
-        });
-
-        let (stream, handle) = stream_res?;
-
-        let sink_res = run_with_high_priority(|| Sink::try_new(&handle));
-        let sink = match sink_res {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-
+        let output = run_with_high_priority(open_output)?;
+        let (sink, queue) = Sink::new_idle();
+        output.mixer.add(queue);
         sink.set_volume(0.8);
 
         let skip_request = Arc::new(AtomicU64::new(0));
 
         Some(Self {
             sink,
-            _stream: stream,
-            handle,
+            output: Some(output),
+            reopen: Reopen::default(),
             current_channels: 2,
             current_sample_rate: 44100,
             total_duration: None,
@@ -192,27 +305,84 @@ impl RodioBackend {
 
         self.skip_request.store(0, Ordering::Release);
 
-        let new_sink_res = run_with_high_priority(|| Sink::try_new(&self.handle));
-        match new_sink_res {
-            Ok(s) => {
-                self.sink = s;
-                self.sink.set_volume(self.volume as f32 / 100.0);
+        self.sink = self.new_sink();
+        let viz_source = VisualizerSource::new(
+            source,
+            self.sample_buffer.clone(),
+            self.skip_request.clone(),
+        );
+        self.sink.append(viz_source);
+        self.sink.play();
 
-                let viz_source = VisualizerSource::new(
-                    source,
-                    self.sample_buffer.clone(),
-                    self.skip_request.clone(),
-                );
-                self.sink.append(viz_source);
-                self.sink.play();
+        self.accumulated_ms = 0;
+        // Without a device the clock waits for it, as the sound does
+        self.clock_held = self.output.is_none();
+        self.start_instant = self.output.is_some().then(Instant::now);
+        self.is_paused = false;
 
-                self.accumulated_ms = 0;
-                self.start_instant = Some(Instant::now());
-                self.is_paused = false;
+        Ok(())
+    }
 
-                Ok(())
+    /// A sink on the output device, at the current volume. Without a device (it is
+    /// being reopened) the sink plays nowhere until `resume_after_reopen` replaces it.
+    fn new_sink(&self) -> Sink {
+        let (sink, queue) = Sink::new_idle();
+        if let Some(output) = &self.output {
+            output.mixer.add(queue);
+        }
+        sink.set_volume(self.volume as f32 / 100.0);
+        sink
+    }
+
+    /// Drop the stream once the device has failed; true while there is no device.
+    fn output_lost(&mut self) -> bool {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|o| o.failed.load(Ordering::Acquire))
+        {
+            // Also ends cpal's thread, which spins on a failed ALSA device
+            self.output = None;
+            // Hold the clock where the sound stopped
+            if let Some(start) = self.start_instant.take() {
+                self.accumulated_ms += start.elapsed().as_millis() as u64;
             }
-            Err(e) => Err(format!("Failed to create sink: {}", e)),
+            self.clock_held = true;
+        }
+        self.output.is_none()
+    }
+
+    /// If the output device failed: drop its stream, then open the device again
+    /// (paced by a back-off). True when it was reopened; the track is then picked
+    /// up with `resume_after_reopen`.
+    pub fn recover_output(&mut self, now: Instant) -> bool {
+        if !self.output_lost() || !self.reopen.due(now) {
+            return false;
+        }
+        self.output = run_with_high_priority(open_output);
+        if self.output.is_some() {
+            log::info!("Audio output opened again");
+        }
+        self.output.is_some()
+    }
+
+    /// Play the current track again on the reopened device, where it stopped and
+    /// keeping its pause state. A live stream needs its fresh `pcm` source.
+    pub fn resume_after_reopen(&mut self, pcm: Option<crate::audio::pcm_source::PcmSource>) {
+        let pos_ms = self.clock_ms();
+        let paused = self.is_paused;
+        match pcm {
+            Some(source) => {
+                let _ = self.play_pcm_source(source, self.total_duration);
+                self.sync_position(pos_ms);
+                if paused {
+                    self.pause();
+                }
+            }
+            None => {
+                self.clock_held = false;
+                self.reopen_at(pos_ms);
+            }
         }
     }
 
@@ -234,31 +404,23 @@ impl RodioBackend {
 
         self.skip_request.store(0, Ordering::Release);
 
-        let new_sink_res = run_with_high_priority(|| Sink::try_new(&self.handle));
-        match new_sink_res {
-            Ok(s) => {
-                self.sink = s;
-                self.sink.set_volume(self.volume as f32 / 100.0);
+        self.sink = self.new_sink();
+        let viz_source = VisualizerSource::new(
+            source,
+            self.sample_buffer.clone(),
+            self.skip_request.clone(),
+        );
+        self.sink.append(viz_source);
+        self.sink.play();
 
-                let viz_source = VisualizerSource::new(
-                    source,
-                    self.sample_buffer.clone(),
-                    self.skip_request.clone(),
-                );
-                self.sink.append(viz_source);
-                self.sink.play();
+        // The stream is silent until the remote side starts delivering audio:
+        // hold the clock at zero until `sync_position` reports the real position.
+        self.accumulated_ms = 0;
+        self.start_instant = None;
+        self.clock_held = true;
+        self.is_paused = false;
 
-                // The stream is silent until the remote side starts delivering audio:
-                // hold the clock at zero until `sync_position` reports the real position.
-                self.accumulated_ms = 0;
-                self.start_instant = None;
-                self.clock_held = true;
-                self.is_paused = false;
-
-                Ok(())
-            }
-            Err(e) => Err(format!("Failed to create sink: {}", e)),
-        }
+        Ok(())
     }
 
     /// Set the playback clock to a position reported by the stream itself.
@@ -379,11 +541,7 @@ impl RodioBackend {
             return;
         };
         self.sink.stop();
-        let Ok(new_sink) = run_with_high_priority(|| Sink::try_new(&self.handle)) else {
-            return;
-        };
-        self.sink = new_sink;
-        self.sink.set_volume(self.volume as f32 / 100.0);
+        self.sink = self.new_sink();
 
         // Prefer the decoder's own seek; otherwise decode and discard up to the target.
         let seeked = source.try_seek(Duration::from_millis(pos_ms)).is_ok();
@@ -430,6 +588,12 @@ impl RodioBackend {
             if self.start_instant.is_some() {
                 self.start_instant = Some(Instant::now());
             }
+            return;
+        }
+        // No device pulls the sink, so its seek would wait forever: move the clock,
+        // which is where `resume_after_reopen` starts the track again.
+        if self.output_lost() {
+            self.accumulated_ms = pos_ms;
             return;
         }
 
@@ -569,5 +733,75 @@ mod tests {
         assert_eq!(skip_samples(1, 44100, 2), 88);
         assert_eq!(skip_samples(1000, 48000, 2), 96000);
         assert_eq!(skip_samples(1000, 44100, 6) % 6, 0);
+    }
+
+    #[test]
+    fn reopen_attempts_back_off_and_start_over_after_a_quiet_spell() {
+        let mut reopen = Reopen::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // The first failure is retried at once, then after 0.5 s, 1 s, 2 s...
+        assert!(reopen.due(at(0)));
+        assert!(!reopen.due(at(100)));
+        assert!(reopen.due(at(500)));
+        assert!(!reopen.due(at(1400)));
+        assert!(reopen.due(at(1500)));
+        assert!(!reopen.due(at(3400)));
+        assert!(reopen.due(at(3500)));
+        // ...never more than REOPEN_MAX_DELAY apart, however long it keeps failing
+        let mut now = at(3500);
+        for _ in 0..20 {
+            now += REOPEN_MAX_DELAY;
+            assert!(reopen.due(now));
+        }
+        assert!(!reopen.due(now + REOPEN_MAX_DELAY - Duration::from_millis(1)));
+        now += REOPEN_MAX_DELAY;
+        assert!(reopen.due(now));
+        // A device that worked for a while is retried at once again
+        let later = now + REOPEN_MAX_DELAY * 3;
+        assert!(reopen.due(later));
+        assert!(!reopen.due(later + Duration::from_millis(100)));
+        assert!(reopen.due(later + REOPEN_FIRST_DELAY));
+    }
+
+    static STREAM_ERROR_LOGS: AtomicU64 = AtomicU64::new(0);
+
+    struct CountingLogger;
+
+    impl log::Log for CountingLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            // The target is the module that logs: this test module's parent
+            if record.target() == module_path!().trim_end_matches("::tests")
+                && record.args().to_string().starts_with("Audio output failed")
+            {
+                STREAM_ERROR_LOGS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn a_failing_stream_is_flagged_and_logged_once() {
+        // Arrange: a stream error that cpal repeats about 1,200 times a second
+        log::set_logger(&CountingLogger).expect("no other test installs a logger");
+        log::set_max_level(log::LevelFilter::Info);
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut on_error = on_stream_error(failed.clone());
+
+        // Act
+        for _ in 0..10_000 {
+            on_error(rodio::cpal::StreamError::BackendSpecific {
+                err: rodio::cpal::BackendSpecificError {
+                    description: "`alsa::poll()` returned POLLERR".to_string(),
+                },
+            });
+        }
+
+        // Assert
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(STREAM_ERROR_LOGS.load(Ordering::Relaxed), 1);
     }
 }
