@@ -435,6 +435,11 @@ impl Player {
                 if backend.recover_output(std::time::Instant::now()) && !was_finished {
                     let pcm = current_is_spotify.then(|| spotify_backend.get_or_create_source());
                     backend.resume_after_reopen(pcm);
+                    if current_is_spotify {
+                        // The new ring lost what was buffered: have librespot play from
+                        // where the sound stopped, which also reports the position again
+                        spotify_backend.seek(backend.get_position().as_millis() as u32);
+                    }
                 }
 
                 spotify_backend.check_stall(
