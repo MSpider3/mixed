@@ -19,9 +19,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Attempts per piece before the stream fails.
 const ATTEMPTS: u32 = 3;
-/// Limit for fetching the first piece: the player thread waits for it, answering
-/// no pause, stop or seek meanwhile.
+/// Limit for one request, body included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// The player thread waits for the first piece, answering no pause, stop or seek
+/// meanwhile: a server that does not answer within this gets fewer attempts. A slow
+/// transfer once it answers is not cut short.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+const OPEN_ATTEMPTS: u32 = 2;
 
 struct Shared {
     url: String,
@@ -77,12 +81,15 @@ async fn fetch(
     url: &str,
     start: u64,
     end: u64,
+    answer_within: Duration,
 ) -> Result<(Vec<u8>, Option<u64>), String> {
-    let response = client
+    let request = client
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
-        .send()
+        .send();
+    let response = tokio::time::timeout(answer_within, request)
         .await
+        .map_err(|_| "the server did not answer".to_string())?
         .map_err(|e| e.to_string())?;
     let status = response.status();
     // "bytes 0-524287/2559471"
@@ -122,39 +129,41 @@ async fn fetch_with_retries(
     url: &str,
     start: u64,
     end: u64,
+    attempts: u32,
+    answer_within: Duration,
 ) -> Result<(Vec<u8>, Option<u64>), String> {
     let mut last = String::new();
-    for attempt in 0..ATTEMPTS {
-        match fetch(client, url, start, end).await {
+    for attempt in 0..attempts {
+        match fetch(client, url, start, end, answer_within).await {
             Ok(answer) => return Ok(answer),
             Err(e) => last = e,
         }
-        tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
+        if attempt + 1 < attempts {
+            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
+        }
     }
     Err(last)
 }
 
 impl StreamHandle {
     /// Start fetching `url`. Blocks until the first piece is in, which also tells the
-    /// length, for at most `OPEN_TIMEOUT`. The whole file is saved as `save_to` once fetched.
+    /// length; a server that does not answer is given up on after `OPEN_ATTEMPTS`
+    /// waits of `OPEN_TIMEOUT`. The whole file is saved as `save_to` once fetched.
     pub fn open(url: &str, save_to: PathBuf) -> Result<Self, String> {
         Self::open_within(url, save_to, OPEN_TIMEOUT)
     }
 
-    fn open_within(url: &str, save_to: PathBuf, limit: Duration) -> Result<Self, String> {
+    fn open_within(url: &str, save_to: PathBuf, answer_within: Duration) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| e.to_string())?;
-        // The timer needs the runtime, so it is made inside it
-        let first = rt.block_on(async {
-            tokio::time::timeout(limit, fetch_with_retries(&client, url, 0, CHUNK - 1)).await
-        });
-        let (first, total) = first.map_err(|_| "The YouTube stream did not answer in time")??;
+        let first = fetch_with_retries(&client, url, 0, CHUNK - 1, OPEN_ATTEMPTS, answer_within);
+        let (first, total) = rt.block_on(first)?;
         let len = total.unwrap_or(first.len() as u64);
         if len == 0 {
             return Err("The stream is empty".to_string());
@@ -202,7 +211,8 @@ async fn fetch_all(shared: Arc<Shared>, client: reqwest::Client, save_to: PathBu
         };
         let start = index * CHUNK;
         let end = (start + CHUNK).min(shared.len) - 1;
-        match fetch_with_retries(&client, &shared.url, start, end).await {
+        match fetch_with_retries(&client, &shared.url, start, end, ATTEMPTS, REQUEST_TIMEOUT).await
+        {
             Ok((bytes, _)) => {
                 if let Ok(mut chunks) = shared.chunks.lock() {
                     chunks[index as usize] = Some(Arc::new(bytes));
@@ -347,7 +357,39 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(StreamHandle::open_within(&url, save_to, Duration::from_millis(500)).is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(OPEN_TIMEOUT < Duration::from_secs(10));
+        assert!(OPEN_TIMEOUT * OPEN_ATTEMPTS < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_slow_server_that_keeps_sending_is_not_cut_off() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        // Answers at once, then sends its 1 KiB in four parts over 0.8 s
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request);
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/1024\r\n\
+                        Content-Length: 1024\r\n\r\n";
+            conn.write_all(head.as_bytes()).unwrap();
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(200));
+                conn.write_all(&[7u8; 256]).unwrap();
+            }
+        });
+        let save_to = std::env::temp_dir().join("mixed-slow-server.webm");
+        let handle = StreamHandle::open_within(&url, save_to.clone(), Duration::from_millis(300))
+            .expect("a slow but answering server plays");
+        assert_eq!(handle.shared.len, 1024);
+        // The only piece is in, so the stream saves itself: wait for that, then clean up
+        for _ in 0..100 {
+            if save_to.exists() {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let _ = std::fs::remove_file(&save_to);
     }
 
     #[test]
