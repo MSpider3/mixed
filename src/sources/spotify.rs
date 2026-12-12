@@ -153,6 +153,13 @@ struct SpotifyUserMe {
     product: Option<String>,
 }
 
+/// Spotify stopped sending `product` to Development Mode apps (February 2026),
+/// which need Premium anyway, so only an account it calls something else is refused.
+#[cfg(feature = "spotify")]
+fn has_premium(me: &SpotifyUserMe) -> bool {
+    me.product.as_deref().is_none_or(|p| p == "premium")
+}
+
 #[cfg(feature = "spotify")]
 fn best_image(images: Option<&[SpotifyImage]>) -> Option<String> {
     images?
@@ -417,7 +424,7 @@ impl SpotifyClient {
             .json::<SpotifyUserMe>()
             .await
             .map_err(|e| format!("Failed to parse user profile: {}", e))?;
-        self.is_premium = me.product.as_deref() == Some("premium");
+        self.is_premium = has_premium(&me);
         self.user_name = me.display_name.or(Some(me.id));
         if !self.is_premium {
             return Err("Spotify Premium is required.".into());
@@ -1286,6 +1293,16 @@ mod tests {
         let item = track_item(bare, Some(&album));
         assert_eq!(item.album.as_deref(), Some("The Album"));
         assert_eq!(item.artwork_url.as_deref(), Some("big"));
+    }
+
+    #[test]
+    #[cfg(feature = "spotify")]
+    fn a_profile_without_product_is_not_refused() {
+        // Since February 2026 Spotify leaves `product` out for Development Mode apps
+        let me = |json| serde_json::from_str::<SpotifyUserMe>(json).unwrap();
+        assert!(has_premium(&me(r#"{"id":"u","product":"premium"}"#)));
+        assert!(has_premium(&me(r#"{"id":"u","display_name":"U"}"#)));
+        assert!(!has_premium(&me(r#"{"id":"u","product":"free"}"#)));
     }
 
     #[test]
