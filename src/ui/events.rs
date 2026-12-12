@@ -20,6 +20,11 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         }
     }
 
+    // The help filter only lives while Help is shown
+    if app.active_panel != ActivePanel::Help {
+        app.help_filtering = false;
+    }
+
     // Explicit Ctrl+C global quit
     if key.modifiers.contains(event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
@@ -87,7 +92,9 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
                 app.search_query.clear();
             }
         }
-        KeyCode::F(5) if app.source != crate::app::SourceTab::Unified => {
+        KeyCode::F(5)
+            if app.source != crate::app::SourceTab::Unified && !app.awaiting_dir_input =>
+        {
             app.active_panel = ActivePanel::Search;
             app.searching = true;
             app.search_query.clear();
@@ -136,7 +143,7 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         return false;
     }
 
-    // Typing the help view's filter; other keys (F-keys, Tab) still work
+    // Typing the help view's filter; F-keys, Tab and the scroll keys still work
     if app.help_filtering && app.active_panel == ActivePanel::Help {
         let typed = match key.code {
             KeyCode::Esc => {
@@ -161,6 +168,21 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         if typed {
             app.help_scroll = 0;
             app.refresh_needed = true;
+            return false;
+        }
+        // Any other key (Left, Right, Delete, Insert...) must not reach the global handler
+        if !matches!(
+            key.code,
+            KeyCode::F(_)
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+        ) {
             return false;
         }
     }
@@ -285,7 +307,10 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         KeyCode::Up | KeyCode::Char('k') => scroll_up(app),
         KeyCode::Down | KeyCode::Char('j') => scroll_down(app),
         KeyCode::PageUp if app.active_panel == ActivePanel::Help => {
-            app.help_scroll = app.help_scroll.saturating_sub(HELP_PAGE);
+            app.help_scroll = app
+                .help_scroll
+                .min(app.help_scroll_max.get())
+                .saturating_sub(HELP_PAGE);
         }
         KeyCode::PageDown if app.active_panel == ActivePanel::Help => {
             app.help_scroll = (app.help_scroll + HELP_PAGE).min(app.help_scroll_max.get());
@@ -349,7 +374,7 @@ pub fn handle_key(app: &mut App, mut key: event::KeyEvent) -> bool {
         }
 
         // Search shortcut
-        KeyCode::Char('/') => {
+        KeyCode::Char('/') if app.source != crate::app::SourceTab::Unified => {
             app.active_panel = ActivePanel::Search;
             app.searching = true;
             app.search_query.clear();
@@ -553,7 +578,12 @@ fn scroll_up(app: &mut App) {
         ActivePanel::NowPlaying if app.show_full_lyrics && app.lyrics_scroll > 0 => {
             app.lyrics_scroll -= 1;
         }
-        ActivePanel::Help => app.help_scroll = app.help_scroll.saturating_sub(1),
+        ActivePanel::Help => {
+            app.help_scroll = app
+                .help_scroll
+                .min(app.help_scroll_max.get())
+                .saturating_sub(1);
+        }
         _ => {}
     }
 }
@@ -728,16 +758,22 @@ fn handle_play_next(app: &mut App) {
 
 fn handle_delete(app: &mut App) {
     if app.active_panel == ActivePanel::Queue && app.queue_cursor < app.playlist.len() {
-        let is_current = Some(app.queue_cursor) == app.playlist.current_real_index();
-        app.playlist.remove(app.queue_cursor);
+        let removed = app.queue_cursor;
+        let is_current = Some(removed) == app.playlist.current_real_index();
+        // The cursor moves to the next row shown (the previous one at the end of the list)
+        let mut keep = app.playlist.neighbor_in_play_order(removed, true);
+        if keep == removed {
+            keep = app.playlist.neighbor_in_play_order(removed, false);
+        }
+        let queue_over = app.playlist.remove(removed);
         if app.playlist.is_empty() {
             app.clear_playlist();
             return;
         }
-        if app.queue_cursor >= app.playlist.len() && app.queue_cursor > 0 {
-            app.queue_cursor -= 1;
-        }
-        if is_current {
+        app.queue_cursor = if keep > removed { keep - 1 } else { keep };
+        if queue_over {
+            app.stop();
+        } else if is_current {
             app.play_current();
         }
         app.rebuild_flat_library_view();
@@ -748,9 +784,15 @@ fn handle_delete(app: &mut App) {
 pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
     let x = mouse.column;
     let y = mouse.row;
+    if app.active_panel != ActivePanel::Help {
+        app.help_filtering = false;
+    }
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                app.bar_drag = false;
+            }
             // 1. Scrollbar click & drag (Queue / Library / Search)
             if let Some(sb_rect) = app.ui_bounds.scrollbar_rect {
                 if x >= sb_rect.x
@@ -768,6 +810,15 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
                                 let pos = target.min(total.saturating_sub(1));
                                 app.queue_cursor =
                                     app.playlist.play_order.get(pos).copied().unwrap_or(pos);
+                            }
+                        }
+                        ActivePanel::Library if app.active_source_view().is_some() => {
+                            if let Some(view) = app.active_source_view_mut() {
+                                let total = view.flat.len();
+                                if total > 0 {
+                                    let target = (ratio * total as f64).round() as usize;
+                                    view.cursor = target.min(total - 1);
+                                }
                             }
                         }
                         ActivePanel::Library => {
@@ -807,7 +858,13 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
 
             // 2. Progress bar click & drag (direct seek)
             if let Some(bar_rect) = app.ui_bounds.progress_bar_rect {
-                if y == bar_rect.y && x >= bar_rect.x && x < bar_rect.x + bar_rect.width {
+                let pressed = matches!(mouse.kind, MouseEventKind::Down(_));
+                if (pressed || app.bar_drag)
+                    && y == bar_rect.y
+                    && x >= bar_rect.x
+                    && x < bar_rect.x + bar_rect.width
+                {
+                    app.bar_drag = true;
                     let denom = bar_rect.width.saturating_sub(1).max(1);
                     let ratio = ((x.saturating_sub(bar_rect.x) as f64) / (denom as f64)).min(1.0);
                     app.seek_to_ratio(ratio);
@@ -863,34 +920,31 @@ pub fn handle_mouse(app: &mut App, mouse: event::MouseEvent) {
                 }
             }
 
-            // 3b. Footer tab click
-            if let Some(footer_rect) = app.ui_bounds.footer_tabs_rect {
-                if y == footer_rect.y && x >= footer_rect.x && x < footer_rect.x + footer_rect.width
-                {
-                    let rel_x = x - footer_rect.x;
-                    let tabs = crate::app::tabs_for(app.source);
-                    let tab_width = footer_rect.width / (tabs.len() as u16);
-                    if let Some(div) = rel_x.checked_div(tab_width) {
-                        let selected_tab = div.min(tabs.len() as u16 - 1) as usize;
-                        let prev_panel = app.active_panel;
-                        let (_, _, panel) = tabs[selected_tab];
-                        if panel == ActivePanel::Search {
-                            app.active_panel = ActivePanel::Search;
-                            app.searching = true;
-                            app.search_query.clear();
-                        } else {
-                            app.active_panel = panel;
-                        }
-
-                        if prev_panel == ActivePanel::Search
-                            && app.active_panel != ActivePanel::Search
-                        {
-                            app.searching = false;
-                            app.search_query.clear();
-                        }
-                        app.refresh_needed = true;
-                        return;
+            // 3b. Footer tab click: each tab's drawn x range
+            if app.ui_bounds.footer_tabs_rect.is_some_and(|r| y == r.y) {
+                let hit = app
+                    .ui_bounds
+                    .footer_tabs
+                    .iter()
+                    .find(|(x0, x1, _)| x >= *x0 && x < *x1)
+                    .map(|(_, _, panel)| *panel);
+                if let Some(panel) = hit {
+                    let prev_panel = app.active_panel;
+                    if panel == ActivePanel::Search {
+                        app.active_panel = ActivePanel::Search;
+                        app.searching = true;
+                        app.search_query.clear();
+                    } else {
+                        app.active_panel = panel;
                     }
+
+                    if prev_panel == ActivePanel::Search && app.active_panel != ActivePanel::Search
+                    {
+                        app.searching = false;
+                        app.search_query.clear();
+                    }
+                    app.refresh_needed = true;
+                    return;
                 }
             }
 

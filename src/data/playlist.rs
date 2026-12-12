@@ -178,8 +178,11 @@ impl Playlist {
         }
     }
 
-    pub fn remove(&mut self, idx: usize) {
+    /// Remove an entry. Returns true when it was the playing track and no track
+    /// follows it (the queue is over), so the caller should stop instead of playing.
+    pub fn remove(&mut self, idx: usize) -> bool {
         *self.cached_visual_items.borrow_mut() = None;
+        let mut queue_over = false;
         if idx < self.entries.len() {
             let playing_real = self.current_real_index();
             let removed = self.entries.remove(idx);
@@ -217,9 +220,15 @@ impl Playlist {
             };
 
             if self.current >= self.play_order.len() && !self.play_order.is_empty() {
-                self.current = self.play_order.len() - 1;
+                if playing_real == Some(idx) && self.repeat != RepeatMode::Queue {
+                    queue_over = true;
+                    self.current = self.play_order.len() - 1;
+                } else {
+                    self.current = 0;
+                }
             }
         }
+        queue_over
     }
 
     pub fn clear(&mut self) {
@@ -542,6 +551,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn removing_the_playing_last_track_ends_the_queue_unless_repeating_it() {
+        let build = |repeat| {
+            let mut playlist = Playlist::new();
+            for name in ["a.mp3", "b.mp3", "c.mp3"] {
+                add_track(&mut playlist, name);
+            }
+            playlist.repeat = repeat;
+            playlist.current = 2;
+            playlist
+        };
+
+        let mut off = build(RepeatMode::Off);
+        assert!(off.remove(2), "nothing follows the removed playing track");
+        assert_eq!(off.len(), 2);
+
+        let mut queue = build(RepeatMode::Queue);
+        assert!(!queue.remove(2), "repeat queue wraps to the first track");
+        assert_eq!(queue.current_real_index(), Some(0));
+
+        let mut middle = build(RepeatMode::Off);
+        middle.current = 1;
+        assert!(!middle.remove(1), "the next track slides in");
+        assert_eq!(middle.current_real_index(), Some(1));
+
+        let mut other = build(RepeatMode::Off);
+        assert!(!other.remove(0), "removing another track keeps playing");
+        assert_eq!(other.current_real_index(), Some(1));
     }
 
     #[test]

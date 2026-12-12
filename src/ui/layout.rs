@@ -401,6 +401,10 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_info_pane(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height < 10 {
+        let hint = Paragraph::new("Window too short for the Track view")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(C_DIM));
+        f.render_widget(hint, area);
         return;
     }
 
@@ -1276,7 +1280,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
                 _ => String::new(),
             }
         };
-        let name_w = width.saturating_sub(2 + tree.width() + 3 + INFO_W).max(4);
+        let (name_w, info_w) = library_row_widths(width, tree.width(), INFO_W);
 
         list_items.push(ListItem::new(Line::from(vec![
             // Queued: a check mark
@@ -1287,7 +1291,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(tree, style),
             Span::styled(icon, style),
             Span::styled(fit(entry.name(), name_w), style),
-            Span::styled(fit_right(&info, INFO_W), Style::default().fg(C_INACTIVE)),
+            Span::styled(fit_right(&info, info_w), Style::default().fg(C_INACTIVE)),
         ])));
     }
     app.ui_bounds.rows = rows;
@@ -1619,6 +1623,12 @@ fn draw_browse(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(widget, list_area);
 
     if view.flat.len() > visible_height {
+        app.ui_bounds.scrollbar_rect = Some(Rect::new(
+            list_area.x + list_area.width.saturating_sub(1),
+            list_area.y,
+            1,
+            list_area.height,
+        ));
         render_scrollbar(f, list_area, view.flat.len(), visible_height, start);
     }
 }
@@ -2295,6 +2305,12 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
 
         let line = Line::from(spans);
+        let widths: Vec<usize> = tabs
+            .iter()
+            .map(|(key, label, _)| label.width() + if keys { key.width() + 1 } else { 0 })
+            .collect();
+        app.ui_bounds.footer_tabs =
+            footer_tab_hits(tabs_area, tabs, &widths, sep.width(), line.width());
         let widget = Paragraph::new(line).alignment(ratatui::layout::Alignment::Center);
         f.render_widget(widget, tabs_area);
     } else {
@@ -2334,17 +2350,73 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             spans.push(Span::styled(format!("{} {}", key, label), style));
         }
         let line = Line::from(spans);
+        let widths: Vec<usize> = tabs
+            .iter()
+            .map(|(key, label, _)| key.width() + 1 + label.width())
+            .collect();
+        app.ui_bounds.footer_tabs = footer_tab_hits(area, tabs, &widths, 3, line.width());
         let widget = Paragraph::new(line).alignment(ratatui::layout::Alignment::Center);
         f.render_widget(widget, area);
     }
 }
 
+/// The x range of each footer tab in a line of `line_w` cells centred in `area`
+/// the way `Paragraph` centres it; tabs are `widths` wide with `sep_w` between them.
+fn footer_tab_hits(
+    area: Rect,
+    tabs: &[(&str, &str, ActivePanel)],
+    widths: &[usize],
+    sep_w: usize,
+    line_w: usize,
+) -> Vec<(u16, u16, ActivePanel)> {
+    let line_w = line_w.min(u16::MAX as usize) as u16;
+    let mut x = area.x + (area.width / 2).saturating_sub(line_w / 2);
+    let end = area.x + area.width;
+    let mut hits = Vec::new();
+    for ((_, _, panel), w) in tabs.iter().zip(widths) {
+        let w = *w as u16;
+        hits.push((x.min(end), (x + w).min(end), *panel));
+        x = x.saturating_add(w + sep_w as u16);
+    }
+    hits
+}
+
 // ─── Helpers ───────────────────────────────────────────────────────────────
+/// Widths of the name and the info column in a library row: the info column
+/// shrinks (down to nothing) before the row outgrows `width`, the name keeps 4 cells.
+fn library_row_widths(width: usize, tree_w: usize, info_w: usize) -> (usize, usize) {
+    // check mark (2) + icon (3) come before the name
+    let room = width.saturating_sub(2 + tree_w + 3);
+    let info_w = info_w.min(room.saturating_sub(4));
+    (room.saturating_sub(info_w).max(4), info_w)
+}
+
 fn format_time(ms: u64) -> String {
     let total_secs = ms / 1000;
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{}:{:02}", mins, secs)
+}
+
+#[cfg(test)]
+mod library_row_tests {
+    use super::*;
+
+    #[test]
+    fn library_row_fits_its_width_and_keeps_the_time_column() {
+        for width in 20..80 {
+            for tree_w in [0, 4, 8, 12] {
+                let (name_w, info_w) = library_row_widths(width, tree_w, 24);
+                if width >= 2 + tree_w + 3 + 4 + 5 {
+                    assert!(
+                        2 + tree_w + 3 + name_w + info_w <= width,
+                        "{width} {tree_w}"
+                    );
+                    assert!(info_w >= 5, "room for 59:59 at {width} {tree_w}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

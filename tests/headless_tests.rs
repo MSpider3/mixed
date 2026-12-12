@@ -217,8 +217,7 @@ fn test_mouse_interaction_and_navigation() {
 
     // 2. Click footer tab 3 (Search)
     let footer_rect = app.ui_bounds.footer_tabs_rect.unwrap();
-    let tab_width = footer_rect.width / 5;
-    let search_tab_x = footer_rect.x + (tab_width * 3) + 2;
+    let search_tab_x = app.ui_bounds.footer_tabs[3].0 + 1;
 
     let search_click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -235,7 +234,7 @@ fn test_mouse_interaction_and_navigation() {
     assert_eq!(app.search_query, "rena uehara");
 
     // 3. Switch away to Library using mouse click on tab 1 (Library)
-    let library_tab_x = footer_rect.x + tab_width + 2;
+    let library_tab_x = app.ui_bounds.footer_tabs[1].0 + 1;
     let library_click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: library_tab_x,
@@ -2277,4 +2276,248 @@ fn lowercase_letter_with_shift_is_the_uppercase_key() {
 
     assert!(app.stopped, "Shift+s must stop, not toggle shuffle");
     assert!(!app.playlist.shuffle);
+}
+
+/// Footer row text of a drawn frame, one char per cell.
+fn footer_row(terminal: &Terminal<TestBackend>, y: u16) -> Vec<String> {
+    let buf = terminal.backend().buffer();
+    (0..buf.area.width)
+        .map(|x| buf[(x, y)].symbol().to_string())
+        .collect()
+}
+
+fn click(app: &mut App, x: u16, y: u16) {
+    events::handle_mouse(
+        app,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+}
+
+#[test]
+fn test_footer_tab_click_hits_the_tab_drawn_under_the_cursor() {
+    for width in [50u16, 60, 80, 100, 120, 160] {
+        let mut app = create_test_app();
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        for (label, panel) in [
+            ("Playlist", ActivePanel::Queue),
+            ("Library", ActivePanel::Library),
+            ("Track", ActivePanel::NowPlaying),
+            ("Help", ActivePanel::Help),
+        ] {
+            app.active_panel = if panel == ActivePanel::Queue {
+                ActivePanel::Help
+            } else {
+                ActivePanel::Queue
+            };
+            terminal.draw(|f| layout::draw(f, &mut app)).unwrap();
+            let y = app.ui_bounds.footer_tabs_rect.unwrap().y;
+            let row = footer_row(&terminal, y).concat();
+            let at = row
+                .find(label)
+                .unwrap_or_else(|| panic!("{label} at {width}: {row}"));
+            let x = (row[..at].chars().count() + label.len() / 2) as u16;
+            click(&mut app, x, y);
+            assert_eq!(app.active_panel, panel, "{label} at width {width}: {row}");
+        }
+    }
+}
+
+fn press(app: &mut App, code: KeyCode) -> bool {
+    events::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn add_tracks(app: &mut App, names: &[&str]) {
+    for name in names {
+        app.playlist.add(
+            PathBuf::from(name),
+            mixed::data::metadata::TrackMetadata::default(),
+        );
+    }
+}
+
+#[test]
+fn test_help_filter_swallows_untyped_keys_and_ends_when_leaving_help() {
+    let mut app = create_test_app();
+    add_tracks(&mut app, &["/mock/a.mp3", "/mock/b.mp3", "/mock/c.mp3"]);
+    app.playlist.current = 1;
+    app.active_panel = ActivePanel::Help;
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('x'));
+
+    for code in [
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Delete,
+        KeyCode::Insert,
+    ] {
+        press(&mut app, code);
+    }
+    assert_eq!(
+        app.playlist.current, 1,
+        "arrows do not skip tracks while typing"
+    );
+    assert_eq!(app.help_filter, "x");
+    assert!(app.help_filtering);
+
+    // Leaving Help mid-filter and coming back is not typing any more
+    press(&mut app, KeyCode::Tab);
+    assert_ne!(app.active_panel, ActivePanel::Help);
+    press(&mut app, KeyCode::F(6));
+    assert_eq!(app.active_panel, ActivePanel::Help);
+    assert!(!app.help_filtering);
+    assert!(press(&mut app, KeyCode::Char('q')), "q quits again");
+}
+
+#[test]
+fn test_help_scroll_moves_at_once_after_the_window_grows() {
+    let mut app = create_test_app();
+    app.active_panel = ActivePanel::Help;
+    app.help_scroll = 100; // set when the window was small
+    app.help_scroll_max.set(5); // the bigger window scrolls less
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.help_scroll, 4);
+    app.help_scroll = 100;
+    press(&mut app, KeyCode::PageUp);
+    assert!(app.help_scroll < 5);
+}
+
+#[test]
+fn test_slash_and_f5_do_not_open_search_where_it_does_not_exist() {
+    let mut app = create_test_app();
+    app.source = mixed::app::SourceTab::Unified;
+    press(&mut app, KeyCode::Char('/'));
+    assert!(!app.searching);
+    assert_ne!(app.active_panel, ActivePanel::Search);
+
+    // First-run welcome screen: F5 must not steal the typing
+    let mut app = create_test_app();
+    app.awaiting_dir_input = true;
+    press(&mut app, KeyCode::F(5));
+    assert!(!app.searching);
+    assert_ne!(app.active_panel, ActivePanel::Search);
+}
+
+#[test]
+fn test_deleting_the_playing_last_track_stops_and_keeps_cursor_on_next_row() {
+    let mut app = create_test_app();
+    add_tracks(&mut app, &["/mock/a.mp3", "/mock/b.mp3", "/mock/c.mp3"]);
+    app.active_panel = ActivePanel::Queue;
+    app.playlist.current = 2;
+    app.stopped = false;
+    app.queue_cursor = 2;
+    press(&mut app, KeyCode::Delete);
+    assert!(app.stopped, "the queue is over: nothing replays");
+    assert_eq!(app.playlist.len(), 2);
+    assert_eq!(app.queue_cursor, 1, "cursor on the last row shown");
+
+    // Play order differs from entry order: the cursor follows the rows shown
+    let mut app = create_test_app();
+    add_tracks(&mut app, &["/mock/a.mp3", "/mock/b.mp3", "/mock/c.mp3"]);
+    app.active_panel = ActivePanel::Queue;
+    app.playlist.play_order = vec![2, 0, 1];
+    app.playlist.current = 1; // entry 0 plays
+    app.queue_cursor = 2; // first row shown
+    press(&mut app, KeyCode::Delete);
+    // rows now: a (0), b (1); the row after the removed one was "a"
+    assert_eq!(app.queue_cursor, 0);
+}
+
+#[test]
+fn test_track_view_says_so_when_the_window_is_too_short() {
+    let mut app = create_test_app();
+    add_tracks(&mut app, &["/mock/a.mp3"]);
+    app.active_panel = ActivePanel::NowPlaying;
+    let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
+    terminal.draw(|f| layout::draw(f, &mut app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("too short"), "{text}");
+}
+
+#[test]
+fn test_drag_seeks_only_when_it_began_on_the_progress_bar() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut app = create_test_app();
+    app.ui_bounds.progress_bar_rect = Some(ratatui::layout::Rect::new(0, 5, 20, 1));
+    app.ui_bounds.scrollbar_rect = Some(ratatui::layout::Rect::new(30, 0, 1, 10));
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    events::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 30, 2),
+    );
+    app.refresh_needed = false;
+    events::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 10, 5),
+    );
+    assert!(
+        !app.bar_drag && !app.refresh_needed,
+        "drag from the scrollbar does not seek"
+    );
+
+    events::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 4, 5),
+    );
+    assert!(app.bar_drag);
+    events::handle_mouse(
+        &mut app,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 12, 5),
+    );
+    assert!(app.bar_drag, "drag from the bar keeps seeking");
+}
+
+#[test]
+fn test_remote_library_records_its_scrollbar() {
+    use mixed::sources::{BrowseItem, BrowseItemKind};
+    let mut app = create_test_app();
+    app.source = mixed::app::SourceTab::Spotify;
+    app.active_panel = ActivePanel::Library;
+    let view = app.active_source_view_mut().unwrap();
+    view.connected = true;
+    view.flat = (0..60)
+        .map(|i| BrowseItem {
+            id: format!("track:{i}"),
+            title: format!("Song {i}"),
+            subtitle: None,
+            kind: BrowseItemKind::Track,
+            is_container: false,
+            track_ref: None,
+            duration_secs: None,
+            artwork_url: None,
+            album: None,
+            depth: 0,
+        })
+        .collect();
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|f| layout::draw(f, &mut app)).unwrap();
+    let sb = app.ui_bounds.scrollbar_rect.expect("scrollbar recorded");
+
+    // Clicking its bottom jumps the browse cursor, not the local library cursor
+    events::handle_mouse(
+        &mut app,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: sb.x,
+            row: sb.y + sb.height - 1,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(app.active_source_view().unwrap().cursor > 30);
 }
