@@ -135,13 +135,18 @@ impl App {
     }
 
     /// Save lyrics for a track and show them.
-    fn keep_lyrics(&mut self, track: &TrackRef, provider: &str, text: &str) {
+    fn keep_lyrics(&mut self, track: &TrackRef, provider: &str, text: &str, replace_own: bool) {
+        // A BOM would end up mid-file after the source line and hide the first line
+        let text = text.trim_start_matches('\u{feff}');
         let Some(lyrics) = parse_lyrics_text(text) else {
             self.lyrics_searching = false;
             return;
         };
         let saved = format!("[src:{}]\n{}", provider, text.trim_start());
-        match lyrics_store::save(track, &saved, self.config.save_lyrics_next_to_songs) {
+        // The user's own .lrc (even one mixed cannot read) is only replaced when they confirmed it
+        let beside = self.config.save_lyrics_next_to_songs
+            && (replace_own || lyrics_store::user_file(track).is_none());
+        match lyrics_store::save(track, &saved, beside) {
             Ok(path) => log::info!("Saved lyrics from {} to {}", provider, path.display()),
             Err(e) => log::warn!("Could not save lyrics: {}", e),
         }
@@ -160,7 +165,7 @@ impl App {
             return;
         }
         match lyrics {
-            Some(text) => self.keep_lyrics(&track, "Spotify", &text),
+            Some(text) => self.keep_lyrics(&track, "Spotify", &text, false),
             None => self.ask_lyrics_providers(track),
         }
     }
@@ -175,7 +180,7 @@ impl App {
             return;
         }
         match result {
-            Ok(Some(found)) => self.keep_lyrics(&track, found.provider, &found.text),
+            Ok(Some(found)) => self.keep_lyrics(&track, found.provider, &found.text, false),
             Ok(None) => {
                 // Remembered, so that the track is not searched on every play
                 lyrics_store::mark_none(&track);
@@ -294,7 +299,7 @@ impl App {
                     Some(path) => picker.confirm_replace = Some((found, path)),
                     None => {
                         self.lyrics_picker = None;
-                        self.keep_lyrics(&track, found.provider, &found.text);
+                        self.keep_lyrics(&track, found.provider, &found.text, false);
                     }
                 }
             }
@@ -311,7 +316,7 @@ impl App {
             if replace {
                 let track = picker.track.clone();
                 self.lyrics_picker = None;
-                self.keep_lyrics(&track, found.provider, &found.text);
+                self.keep_lyrics(&track, found.provider, &found.text, true);
             }
         }
         self.refresh_needed = true;
@@ -429,6 +434,41 @@ mod tests {
             .unwrap()
             .starts_with(lyrics_store::APP_MARKER));
         assert_eq!(app.current_lyrics.as_ref().map(|l| l.lines.len()), Some(2));
+    }
+
+    #[test]
+    fn an_online_find_never_overwrites_an_unreadable_user_lrc() {
+        let dir = std::env::temp_dir().join("mixed_test_lyrics_auto_own");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = TrackRef::Local(dir.join("song.mp3"));
+        let own = dir.join("song.lrc");
+        let mut app = app_playing(&track);
+        app.config.save_lyrics_next_to_songs = true;
+        // GBK bytes: not UTF-8, so the file cannot be read as lyrics
+        let bytes = [0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
+        std::fs::write(&own, bytes).unwrap();
+
+        app.lyrics_searching = true;
+        app.handle_lyrics_fetched(track.clone(), Ok(Some(found(LRC))));
+        assert_eq!(std::fs::read(&own).unwrap(), bytes);
+        assert!(app.current_lyrics.is_some(), "the found lyrics still show");
+        assert!(
+            lyrics_store::load(&track).is_some(),
+            "and are kept in the cache"
+        );
+        lyrics_store::forget(&track);
+    }
+
+    #[test]
+    fn a_byte_order_mark_in_found_lyrics_does_not_hide_the_first_line() {
+        let track = TrackRef::YouTube("TestLyricsBom01".into());
+        let mut app = app_playing(&track);
+        app.lyrics_searching = true;
+        app.handle_lyrics_fetched(track.clone(), Ok(Some(found(&format!("\u{feff}{LRC}")))));
+        let reloaded = lyrics_store::load(&track);
+        assert!(matches!(reloaded, Some(Lyrics::Synced(d)) if d.lines.len() == 2));
+        lyrics_store::forget(&track);
     }
 
     #[test]

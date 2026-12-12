@@ -240,10 +240,16 @@ fn fill_line(line: &str, genius: &[&str], re: &Regexes) -> Option<String> {
     let masked: Vec<usize> = (0..words.len())
         .filter(|&i| words[i].contains('*'))
         .collect();
-    // The line's own masked words, tags passed over; a mask split by a tag is left alone
+    // The line's own masked tokens must be whole words: a mask split by a tag, or
+    // only part of a word (`<..>mother<..>f***ing`), is left alone
     let is_masked =
         |m: &regex::Match| !m.as_str().starts_with(['[', '<']) && m.as_str().contains('*');
-    if re.both.find_iter(line).filter(is_masked).count() != masked.len() {
+    let tokens = re
+        .both
+        .find_iter(line)
+        .filter(is_masked)
+        .map(|m| m.as_str());
+    if !tokens.eq(masked.iter().map(|&i| words[i])) {
         return None;
     }
     let mut fills = masked
@@ -371,6 +377,17 @@ mod tests {
             "[00:11.32]<00:11.32>Fin<00:11.60>esse <00:11.79>a <00:11.98>nigga <00:12.36>with <00:12.58>some\n\
              [00:11.78]<00:11.78>And <00:11.96>I'm <00:12.14>Like  <00:12.59>\"Fuck <00:12.82>you \" <00:13.45>(Ooo)\n\
              [00:08.99]'99, nigga\n"
+        );
+    }
+
+    #[test]
+    fn a_masked_part_of_a_timed_word_is_left_alone() {
+        assert_eq!(
+            fill_masked_words(
+                "<00:01.00>mother<00:01.40>f***ing <00:01.80>day",
+                "motherfucking day"
+            ),
+            None
         );
     }
 

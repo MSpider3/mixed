@@ -1,4 +1,5 @@
 use super::{SourceEvent, SourceRequest, SourceTab};
+use crate::data::track::TrackRef;
 use crossbeam_channel::{Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,6 +127,7 @@ impl SourceRuntime {
                     let in_flight_downloads: InFlightDownloads = Arc::default();
 
                     let mut last_spotify_refresh = std::time::Instant::now();
+                    let mut lyrics_task: Option<(TrackRef, tokio::task::AbortHandle)> = None;
 
                     while !shutdown_clone.load(Ordering::Relaxed) {
                         // Periodically ensure token stays fresh (every 15 minutes)
@@ -152,7 +154,16 @@ impl SourceRuntime {
                         let spotify_client = spotify_client.clone();
                         let ytdlp = ytdlp.clone();
                         let in_flight = in_flight_downloads.clone();
-                        tokio::spawn(async move {
+                        let lyrics_track = match &req {
+                            SourceRequest::FetchLyrics { track, .. } => Some(track.clone()),
+                            _ => None,
+                        };
+                        if let Some(track) = &lyrics_track {
+                            if !supersede_lyrics_task(&mut lyrics_task, track) {
+                                continue;
+                            }
+                        }
+                        let task = tokio::spawn(async move {
                             handle_request(
                                 req,
                                 event_tx,
@@ -164,6 +175,9 @@ impl SourceRuntime {
                             )
                             .await;
                         });
+                        if let Some(track) = lyrics_track {
+                            lyrics_task = Some((track, task.abort_handle()));
+                        }
                     }
                 });
                 // Dropping the tasks kills the yt-dlp processes they wait for
@@ -263,6 +277,22 @@ async fn youtube_login(
             });
         }
     }
+}
+
+/// Make room for a lyrics lookup of `track`: a lookup still running for another track
+/// is stopped (its answer is no longer wanted). False if one for `track` is running.
+fn supersede_lyrics_task(
+    running: &mut Option<(TrackRef, tokio::task::AbortHandle)>,
+    track: &TrackRef,
+) -> bool {
+    if let Some((old, handle)) = running.take_if(|(_, h)| !h.is_finished()) {
+        if old == *track {
+            *running = Some((old, handle));
+            return false;
+        }
+        handle.abort();
+    }
+    true
 }
 
 async fn handle_request(
@@ -723,5 +753,26 @@ async fn fetch_and_cache_cover(url: &str) -> Option<PathBuf> {
     {
         let _ = url;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_lyrics_lookup_stops_the_one_for_the_previous_track() {
+        let (a, b) = (TrackRef::YouTube("a".into()), TrackRef::YouTube("b".into()));
+        let first = tokio::spawn(std::future::pending::<()>());
+        let mut running = Some((a.clone(), first.abort_handle()));
+
+        assert!(
+            !supersede_lyrics_task(&mut running, &a),
+            "same track keeps running"
+        );
+        assert!(!first.is_finished());
+
+        assert!(supersede_lyrics_task(&mut running, &b));
+        assert!(first.await.unwrap_err().is_cancelled());
     }
 }

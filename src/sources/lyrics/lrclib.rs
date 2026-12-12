@@ -58,6 +58,9 @@ fn first_artist(artist: &str) -> &str {
     artist.split([',', ';']).next().unwrap_or(artist).trim()
 }
 
+/// The exact lookup gets this long; the search that follows gets the rest.
+const EXACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The artists to search by: the first one, then (if that finds nothing) the
 /// whole text, for an artist such as "Tyler, The Creator" that has a comma.
 fn artist_attempts(artist: &str) -> Vec<&str> {
@@ -140,13 +143,18 @@ pub async fn lookup(
         params.push(("duration", duration));
     }
     // A provider too busy for this request may still answer the search below
-    let exact = get::<Record>(http, provider, "/api/get", &params)
-        .await
-        .unwrap_or_else(|e| {
-            log::debug!("{}", e);
-            None
-        })
-        .and_then(|r| r.into_candidate(provider.name));
+    // and a slow one must not use up the time the search needs
+    let exact = tokio::time::timeout(
+        EXACT_TIMEOUT,
+        get::<Record>(http, provider, "/api/get", &params),
+    )
+    .await
+    .unwrap_or_else(|_| Err(format!("{}: timed out", provider.name)))
+    .unwrap_or_else(|e| {
+        log::debug!("{}", e);
+        None
+    })
+    .and_then(|r| r.into_candidate(provider.name));
     if let Some(exact) = exact {
         return Ok(vec![exact]);
     }
