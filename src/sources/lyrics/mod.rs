@@ -111,10 +111,14 @@ async fn request(
     headers: &[(&str, &str)],
     none_on: &[u16],
 ) -> Result<Option<reqwest::Response>, String> {
-    let mut req = http
-        .get(url)
-        .query(params)
-        .header(reqwest::header::USER_AGENT, USER_AGENT);
+    let mut req = http.get(url).query(params);
+    // A caller's own User-Agent replaces ours: `.header` would send both
+    if !headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("user-agent"))
+    {
+        req = req.header(reqwest::header::USER_AGENT, USER_AGENT);
+    }
     for (name, value) in headers {
         req = req.header(*name, *value);
     }
@@ -257,19 +261,30 @@ async fn ask_all(
             (SOURCES.len(), answer) // after the services, so they win ties
         });
     }
-    let mut answers = Vec::new();
+    let mut answers = Answers::new();
     while let Some(done) = tasks.join_next().await {
         match done {
             Ok(answer) => answers.push(answer),
             Err(e) => log::warn!("Lyrics lookup task failed: {}", e),
         }
     }
+    settle(answers)
+}
+
+/// The services' answers in their order: all candidates, and the last error unless
+/// LRCLIB, the main service, answered. With many services one is nearly always
+/// down, but "no lyrics" is only the answer when LRCLIB could be asked.
+type Answers = Vec<(usize, Result<Vec<LyricsCandidate>, String>)>;
+
+fn settle(mut answers: Answers) -> (Vec<LyricsCandidate>, Option<String>) {
     answers.sort_by_key(|(i, _)| *i);
-    let (mut found, mut error, mut answered) = (Vec::new(), None, false);
-    for (_, answer) in answers {
+    let (mut found, mut error, mut main_answered) = (Vec::new(), None, false);
+    for (i, answer) in answers {
         match answer {
             Ok(candidates) => {
-                answered = true;
+                main_answered |= SOURCES
+                    .get(i)
+                    .is_some_and(|s| s.name() == lrclib::LRCLIB.name);
                 found.extend(candidates);
             }
             Err(e) => {
@@ -278,9 +293,7 @@ async fn ask_all(
             }
         }
     }
-    // With many services one is nearly always down: only when none could be
-    // asked is "no lyrics" unknown rather than the answer
-    (found, error.filter(|_| !answered))
+    (found, error.filter(|_| !main_answered))
 }
 
 /// Candidates ranked for the track, with masked words (`f***`) filled from Genius.
@@ -400,6 +413,23 @@ mod tests {
         assert!(!fits_duration(&matches[4], &query));
         // Nothing to compare when the track's length is unknown
         assert!(fits_duration(&matches[4], &LyricsQuery::default()));
+    }
+
+    #[test]
+    fn no_lyrics_is_only_known_when_lrclib_answered() {
+        let lrclib = SOURCES
+            .iter()
+            .position(|s| s.name() == lrclib::LRCLIB.name)
+            .unwrap();
+        let down = |i| (i, Err(format!("service {i} down")));
+        // Six services down and the seventh empty: not a certain "no lyrics"
+        let mut answers: Answers = (0..SOURCES.len()).map(down).collect();
+        answers[SOURCES.len() - 1] = (SOURCES.len() - 1, Ok(Vec::new()));
+        assert!(settle(answers).1.is_some());
+        // LRCLIB answered and another is down: the answer stands
+        let mut answers: Answers = (0..SOURCES.len()).map(down).collect();
+        answers[lrclib] = (lrclib, Ok(Vec::new()));
+        assert!(settle(answers).1.is_none());
     }
 
     #[test]

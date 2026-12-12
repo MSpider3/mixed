@@ -195,7 +195,18 @@ pub fn parse_lrc_content(content: &str) -> Option<LyricsData> {
                 time_secs: ts,
                 text: clean_text.clone(),
             });
-            word_timestamps.push(words.clone());
+            // Word times are written for the first stamp; a repeat plays them later
+            let shift = ts - default_time;
+            word_timestamps.push(
+                words
+                    .iter()
+                    .map(|w| WordTimestamp {
+                        time_secs: w.time_secs + shift,
+                        word: w.word.clone(),
+                        parts: w.parts.iter().map(|&(t, n)| (t + shift, n)).collect(),
+                    })
+                    .collect(),
+            );
         }
     }
 
@@ -459,6 +470,15 @@ mod tests {
         assert_eq!(data.word_timestamps[0][3].word.trim(), "बह");
         assert_eq!(data.word_timestamps[0][4].word.trim(), "ही");
         assert_eq!(data.word_timestamps[0][5].word.trim(), "गया");
+    }
+
+    #[test]
+    fn a_repeated_line_shifts_its_word_times() {
+        let data = parse_lrc_content("[00:10.00][00:50.00]<00:10.00>Hey <00:10.50>you").unwrap();
+        assert_eq!(data.lines.len(), 2);
+        assert_eq!(data.word_timestamps[0][1].time_secs, 10.5);
+        assert_eq!(data.word_timestamps[1][0].time_secs, 50.0);
+        assert_eq!(data.word_timestamps[1][1].time_secs, 50.5);
     }
 
     #[test]

@@ -100,18 +100,33 @@ fn squash(text: &str) -> String {
         .collect()
 }
 
-/// True if the match is the track: its title agrees and its length is the track's.
-fn is_track(found: &Match, query: &LyricsQuery) -> bool {
+/// True if the match is the track: its title (exactly, or loosely unless `exact`) and
+/// artist agree and its length is the track's.
+fn is_track(found: &Match, query: &LyricsQuery, exact: bool) -> bool {
     let (want, got) = (
         squash(&query.title),
         squash(found.song.as_deref().unwrap_or("")),
     );
-    let title_agrees = !want.is_empty() && (got.contains(&want) || want.contains(&got));
+    let title_agrees = !want.is_empty()
+        && !got.is_empty()
+        && if exact {
+            got == want
+        } else {
+            got.contains(&want) || want.contains(&got)
+        };
+    let (artist, singer) = (
+        squash(&query.artist),
+        squash(found.singer.as_deref().unwrap_or("")),
+    );
+    let artist_agrees = artist.is_empty()
+        || singer.is_empty()
+        || singer.contains(&artist)
+        || artist.contains(&singer);
     let length_agrees = match (found.duration, query.duration_secs) {
         (Some(ms), Some(secs)) => (ms / 1000).abs_diff(secs) <= DURATION_TOLERANCE_SECS,
         _ => true,
     };
-    title_agrees && length_agrees
+    title_agrees && artist_agrees && length_agrees
 }
 
 pub async fn lookup(
@@ -129,10 +144,20 @@ pub async fn lookup(
     if let Some(duration) = duration.as_deref() {
         params.push(("duration", duration));
     }
-    let Some(reply) = get_json::<SearchReply>(http, "KuGou", SEARCH, &params, &[]).await? else {
+    let Some(mut reply) = get_json::<SearchReply>(http, "KuGou", SEARCH, &params, &[]).await?
+    else {
         return Ok(Vec::new());
     };
-    let Some(found) = reply.candidates.into_iter().find(|m| is_track(m, query)) else {
+    let pick = |exact| {
+        reply
+            .candidates
+            .iter()
+            .position(|m| is_track(m, query, exact))
+    };
+    let Some(found) = pick(true)
+        .or_else(|| pick(false))
+        .map(|i| reply.candidates.swap_remove(i))
+    else {
         return Ok(Vec::new());
     };
     for format in ["krc", "lrc"] {
@@ -236,8 +261,61 @@ mod tests {
             song: Some(song.into()),
             duration: Some(ms),
         };
-        assert!(is_track(&found("Blinding Lights", 200_097), &query));
-        assert!(!is_track(&found("Blinding Lights (Live)", 260_000), &query));
-        assert!(!is_track(&found("Other", 200_000), &query));
+        assert!(is_track(&found("Blinding Lights", 200_097), &query, false));
+        assert!(!is_track(
+            &found("Blinding Lights (Live)", 260_000),
+            &query,
+            false
+        ));
+        assert!(!is_track(&found("Other", 200_000), &query, false));
+    }
+
+    #[test]
+    fn titles_and_artists_must_really_agree() {
+        let found = |song: &str, singer: &str| Match {
+            id: String::new(),
+            accesskey: String::new(),
+            singer: Some(singer.into()),
+            song: Some(song.into()),
+            duration: None,
+        };
+        let query = |title: &str| LyricsQuery {
+            title: title.into(),
+            artist: "The Weeknd".into(),
+            ..Default::default()
+        };
+        // An empty title (all punctuation) is no title
+        assert!(!is_track(
+            &found("Anything", "The Weeknd"),
+            &query("!!!"),
+            false
+        ));
+        assert!(!is_track(
+            &found("!!!", "The Weeknd"),
+            &query("Anything"),
+            false
+        ));
+        // Same title, other artist
+        assert!(!is_track(
+            &found("Blinding Lights", "Someone Else"),
+            &query("Blinding Lights"),
+            true
+        ));
+        assert!(is_track(
+            &found("Blinding Lights", "The Weeknd"),
+            &query("Blinding Lights"),
+            true
+        ));
+        // A loose title is not an exact one
+        assert!(!is_track(
+            &found("Blinding Lights (Live)", "The Weeknd"),
+            &query("Blinding Lights"),
+            true
+        ));
+        assert!(is_track(
+            &found("Blinding Lights (Live)", "The Weeknd"),
+            &query("Blinding Lights"),
+            false
+        ));
     }
 }

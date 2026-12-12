@@ -10,6 +10,9 @@ const MIRRORS: [&str; 3] = [
     "https://lyricsplus.prjktla.workers.dev",
 ];
 
+/// One slow mirror must not use up the time of the others.
+const MIRROR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Debug, Deserialize)]
 struct PlusReply {
     #[serde(rename = "type")]
@@ -99,7 +102,13 @@ async fn ask(
     let mut error = String::new();
     for mirror in MIRRORS {
         let url = format!("{}/v2/lyrics/get", mirror);
-        match get_json::<PlusReply>(http, "LyricsPlus", &url, &params, &[]).await {
+        let reply = tokio::time::timeout(
+            MIRROR_TIMEOUT,
+            get_json::<PlusReply>(http, "LyricsPlus", &url, &params, &[]),
+        )
+        .await
+        .unwrap_or_else(|_| Err("LyricsPlus: timed out".to_string()));
+        match reply {
             Ok(Some(reply)) => {
                 let source = reply.metadata.as_ref().and_then(|m| m.source.as_deref());
                 let provider = provider_name(source);
@@ -120,14 +129,12 @@ async fn ask(
     Err(error)
 }
 
-/// The track's lyrics as LyricsPlus has them (Apple Music), and QQ Music's, one
-/// request after the other.
+/// The track's lyrics as LyricsPlus has them (Apple Music), and QQ Music's, asked at once.
 pub async fn lookup(
     http: &reqwest::Client,
     query: &LyricsQuery,
 ) -> Result<Vec<LyricsCandidate>, String> {
-    let default = ask(http, query, None).await;
-    let qq = ask(http, query, Some("qq")).await;
+    let (default, qq) = tokio::join!(ask(http, query, None), ask(http, query, Some("qq")));
     match (default, qq) {
         (Err(e), Err(_)) => Err(e),
         (default, qq) => {
