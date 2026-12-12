@@ -5,6 +5,47 @@ All notable changes to the **mixed** music player will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.2] - 2026-12-13
+
+### Fixed
+- **Spotify with your own Client ID**: every account signed in with its own Client ID was refused with "Spotify Premium is required". Since February 2026 Spotify no longer tells Development Mode apps which plan an account has; only an account Spotify says is not Premium is refused now.
+- **Sound stopping for good after an audio device error**: when the audio device failed (for example after the sound system restarted), playback went silent until `mixed` was restarted, and the same error was written to `mixed.log` about 1,200 times a second (one log reached 394 MB). The error is now logged once, the device is opened again, and the track continues where it stopped, paused or not, at the same volume.
+- **Left and right swapped on Spotify** after a seek or a skip, until the next track.
+- **Broken terminal after a crash**: a crash outside the main thread left the terminal without a cursor and with mouse and raw mode still on.
+- **Your own `.lrc` files**: an automatic lyrics lookup could overwrite a `.lrc` file you made, when `mixed` could not read it (for example one not saved as UTF-8). It is now only replaced when you choose other lyrics with `y`.
+- **Lyrics**:
+  - Masked words split into timed syllables were filled in wrongly.
+  - "No lyrics" was remembered for a track when most lyrics services were down at the time.
+  - Lookups for skipped tracks kept running.
+  - KuGou accepted songs that only shared part of the title.
+  - One slow server could make LyricsPlus or LRCLIB miss lyrics they had.
+  - A byte-order mark could hide the first line.
+  - Lines with several timestamps kept the word timing of their first one.
+- **YouTube search**: a music video or audiobook among the results made the whole song or album search come back empty.
+- **YouTube streams**: opening a stream from a server that did not answer held playback controls for up to 80 seconds; it now gives up after about 12 seconds.
+- **Spotify playback**: the stall watchdog gave up on a long track after three stalls even when each one had recovered, and a seek could briefly jump the clock back.
+- **Mouse**:
+  - Clicking a footer tab (F2 to F6) often opened the tab next to it.
+  - A drag that crossed the progress bar seeked.
+  - The scrollbar of Spotify and YouTube libraries could not be clicked.
+- **Queue**:
+  - Deleting the playing track when it was the last one replayed the track before it.
+  - After a delete, the cursor jumped to an unrelated row when shuffle was on.
+- **Help view**:
+  - While typing a filter, `←` and `→` skipped tracks.
+  - Leaving Help in the middle of a filter kept it in typing mode.
+  - After the window grew, `↑` needed many presses before it moved.
+- **Small windows**:
+  - At 50 to 57 columns, library rows inside folders lost their time.
+  - At 10 or 11 rows, the Track view was blank; it now says the window is too short.
+- **Keys**:
+  - `/` opened a search in the Unified view, which has none.
+  - F5 on the first-start screen sent your typing to search.
+- **Terminals that do not report their colours**: switching back to `mixed` made it ignore keys for a moment.
+- **Visualizer**: could show the wrong channel after a seek.
+
+---
+
 ## [1.9.1] - 2026-12-08
 
 ### Fixed
